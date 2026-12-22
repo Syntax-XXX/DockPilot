@@ -113,8 +113,8 @@ DockPilot exposes a Model Context Protocol server so an external AI agent can re
 The control layer is deliberately conservative:
 
 - It contains **no business logic of its own**. Every tool calls the same DockPilot service layer that the web API uses.
-- There is **no shell execution tool, no arbitrary SQL tool, no Docker socket access, and no generic "execute anything" tool**. Each capability is a separate, named tool with its own input schema, permission level, and audit category.
-- Docker and agent operations are **not implemented**, so no MCP tool claims to perform them. The tools that exist operate strictly on DockPilot's own data: users, sessions, AI credentials, approvals, and the audit log.
+- There is **no shell execution tool, no arbitrary SQL tool, no raw Docker socket access, and no generic "execute anything" tool**. Each capability is a separate, named tool with its own input schema, permission level, and audit category.
+- Docker tools act only on **registered hosts** over allowlisted sockets, and never on a host that an administrator has disabled. Remote agent operations are **not implemented**, so no MCP tool claims to perform them.
 - Genuinely destructive requests do not execute. They create a pending **human approval request** that an administrator must decide.
 
 ### Transport
@@ -167,7 +167,7 @@ Permissions are ordered `read`, `write`, `destructive` from least to most privil
 - `dockpilot_run_host_diagnostics` — **read**. Runs read-only Docker Doctor checks against a host.
 - `dockpilot_docker_summary` — **read**. Returns organization-scoped host and container counts.
 - `dockpilot_create_host` — **write**. Registers a Docker host over an allowlisted socket.
-- `dockpilot_update_host` — **write**. Updates a host's name, description, labels, metadata, or endpoint.
+- `dockpilot_update_host` — **write**. Updates a host's name or description.
 - `dockpilot_sync_host_containers` — **write**. Re-syncs a host's container inventory.
 - `dockpilot_set_container_state` — **write**. Starts, stops, or restarts a container.
 - `dockpilot_request_session_revocation` — **destructive**. Creates a pending approval to revoke a browser session. Requires a written justification.
