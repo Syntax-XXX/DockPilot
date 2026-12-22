@@ -29,6 +29,13 @@
       "when": 1791627118743,
       "tag": "0003_cuddly_eternity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797932904378,
+      "tag": "0004_audit_truncate_guard",
+      "breakpoints": true
     }
   ]
 }

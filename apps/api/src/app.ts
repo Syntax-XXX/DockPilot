@@ -2,6 +2,7 @@ import Fastify, { LogController } from 'fastify';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { healthResponseSchema } from '@dockpilot/shared';
+import { sql } from './db/index.js';
 import { authRoutes, installSessionAuthentication } from './routes/auth.js';
 import { administratorRoutes } from './routes/admin.js';
 import { dockerRoutes } from './routes/docker.js';
@@ -108,6 +109,28 @@ export async function buildApp() {
         protocolVersion: 1,
       });
       return reply.code(200).header('Cache-Control', 'no-store').send(response);
+    },
+  );
+
+  // Health says the process answers; ready says it can also reach its database.
+  app.get(
+    '/api/v1/ready',
+    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      try {
+        await Promise.race([
+          sql`SELECT 1`,
+          new Promise((_resolve, reject) => {
+            setTimeout(() => {
+              reject(new Error('The database did not answer in time.'));
+            }, 3000).unref();
+          }),
+        ]);
+        return await reply.send({ status: 'ready' });
+      } catch (error) {
+        request.log.error({ err: error }, 'Readiness check failed');
+        return reply.code(503).send({ status: 'unavailable' });
+      }
     },
   );
 

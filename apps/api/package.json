@@ -9,8 +9,10 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "mcp:stdio": "tsx src/mcp/stdio.ts",
+    "mcp:stdio:dist": "node dist/mcp/stdio.js",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:migrate:dist": "node dist/db/migrate.js",
     "test:unit": "vitest run --config vitest.config.ts --project unit",
     "test:integration": "npm run db:migrate && vitest run --config vitest.config.ts --project integration"
   },
@@ -27,7 +29,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
-    "dotenv": "^18.0.6",
     "drizzle-kit": "^0.31.11",
     "fastify-plugin": "^5.0.1",
     "vitest": "^4.1.11"

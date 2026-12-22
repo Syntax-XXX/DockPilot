@@ -100,7 +100,7 @@ async function throwApiError(response: Response): Promise<never> {
   throw new ApiError(response.status, parsed.data.error, parsed.data.message);
 }
 
-export async function fetchSetupStatus(): Promise<boolean> {
+export async function fetchSetupStatus(): Promise<{ required: boolean; codeRequired: boolean }> {
   const response = await fetch('/api/v1/auth/setup-status', {
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
@@ -113,7 +113,10 @@ export async function fetchSetupStatus(): Promise<boolean> {
       'INVALID_API_RESPONSE',
       'The DockPilot server returned an invalid setup response.',
     );
-  return parsed.data.setupRequired;
+  return {
+    required: parsed.data.setupRequired,
+    codeRequired: parsed.data.setupCodeRequired ?? false,
+  };
 }
 
 export async function fetchSession(): Promise<SafeUser | null> {

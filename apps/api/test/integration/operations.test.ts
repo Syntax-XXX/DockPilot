@@ -198,3 +198,58 @@ describe('client addresses behind a proxy', () => {
     }
   }, 30_000);
 });
+
+describe('audit log protection', () => {
+  it('refuses to be truncated', async () => {
+    await expect(client`TRUNCATE audit_logs`).rejects.toThrow('append-only');
+    await expect(client`TRUNCATE organizations CASCADE`).rejects.toThrow('append-only');
+    expect((await client`SELECT id FROM audit_logs`).length).toBeGreaterThan(0);
+  });
+});
+
+describe('production start', () => {
+  it('needs the logged setup code for the first account and reports readiness', async () => {
+    await resetDatabase();
+    vi.resetModules();
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('WEB_ORIGIN', 'https://dockpilot.example.com');
+    vi.stubEnv('MCP_TOKEN_SECRET', 'integration-token-key-with-enough-length');
+    const written: string[] = [];
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+    const { buildApp } = await import('../../src/app.js');
+    const { closeDatabase } = await import('../../src/db/index.js');
+    const production = await buildApp();
+    try {
+      const setup = (setupCode?: string) =>
+        production.inject({
+          method: 'POST',
+          url: '/api/v1/auth/setup',
+          headers: { origin: 'https://dockpilot.example.com', 'content-type': 'application/json' },
+          payload: { ...ownerAccount, ...(setupCode === undefined ? {} : { setupCode }) },
+        });
+      await production.ready();
+      expect((await production.inject('/api/v1/ready')).statusCode).toBe(200);
+      expect((await production.inject('/api/v1/auth/setup-status')).json()).toEqual({
+        setupRequired: true,
+        setupCodeRequired: true,
+      });
+      expect((await setup()).statusCode).toBe(403);
+      expect((await setup('0'.repeat(24))).statusCode).toBe(403);
+      const code = /"setupCode":"([a-f0-9]{24})"/u.exec(written.join(''))?.[1];
+      expect((await setup(code)).statusCode).toBe(201);
+      expect((await setup(code)).json()).toMatchObject({ error: 'SETUP_COMPLETE' });
+      expect((await production.inject('/api/v1/auth/setup-status')).json()).toEqual({
+        setupRequired: false,
+      });
+    } finally {
+      stdout.mockRestore();
+      await production.close();
+      await closeDatabase();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  }, 30_000);
+});

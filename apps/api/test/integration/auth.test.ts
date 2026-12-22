@@ -1,5 +1,6 @@
 import { db, sql as client } from '../../src/db/index.js';
 import { buildApp } from '../../src/app.js';
+import { resetDatabase } from '../helpers/control-harness.js';
 import { organizations, sessions, users } from '../../src/db/schema.js';
 import { createSessionToken, hashPassword, hashSessionToken } from '../../src/lib/security.js';
 
@@ -23,7 +24,7 @@ function ownerHeaders(cookie?: string): Record<string, string> {
 }
 
 beforeEach(async () => {
-  await client`TRUNCATE TABLE audit_logs, sessions, users, organizations CASCADE`;
+  await resetDatabase();
   app = await buildApp();
   await app.ready();
 });

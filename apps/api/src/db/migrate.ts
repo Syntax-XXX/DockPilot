@@ -1,9 +1,5 @@
-import { config } from 'dotenv';
-import { resolve } from 'node:path';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 
-config({ path: resolve(process.cwd(), '../../.env') });
-config({ path: resolve(process.cwd(), '.env') });
 import { db, closeDatabase } from './index.js';
 
 try {

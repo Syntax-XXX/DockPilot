@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, asc, eq, gt, isNull, lte, sql } from 'drizzle-orm';
 import {
+  bootstrapStatusSchema,
   setupAccountSchema,
   loginSchema,
   safeUserSchema,
@@ -10,11 +12,13 @@ import { db } from '../db/index.js';
 import { organizations, sessions, users } from '../db/schema.js';
 import {
   createSessionToken,
+  env,
   hashPassword,
   hashSessionToken,
   isTrustedOrigin,
   isValidSessionToken,
   sessionMaxAgeMs,
+  timingSafeHashEqual,
   verifyPasswordOrBurnTime,
   verifyMutationRequest,
 } from '../lib/security.js';
@@ -23,19 +27,49 @@ import { isMcpRequestUrl } from '../mcp/paths.js';
 import { clearSessionCookie, readSessionCookie, setSessionCookie } from '../lib/cookie.js';
 import type { SafeUser } from '@dockpilot/shared';
 
+function setupComplete(reply: FastifyReply): FastifyReply {
+  return reply
+    .code(403)
+    .send({ error: 'SETUP_COMPLETE', message: 'Initial setup has already been completed.' });
+}
+
 function csrfFailure(reply: FastifyReply): FastifyReply {
   return reply.code(403).send({ error: 'FORBIDDEN', message: 'Cross-origin request rejected.' });
 }
 
+/**
+ * Whoever creates the first account controls the Docker engine, so in production that takes a
+ * code only someone with access to the server log can read. It is new after every restart and
+ * worthless once an owner exists.
+ */
+function createSetupCode(): string | null {
+  return env.NODE_ENV === 'production' ? randomBytes(12).toString('hex') : null;
+}
+
+async function ownerExists(): Promise<boolean> {
+  return (await db.select({ id: users.id }).from(users).limit(1)).length > 0;
+}
+
 export function authRoutes(app: FastifyInstance): void {
+  const setupCode = createSetupCode();
+
+  app.addHook('onReady', async () => {
+    if (setupCode === null || (await ownerExists())) return;
+    app.log.warn({ setupCode }, 'No owner account exists yet. Create it with this setup code.');
+  });
+
   app.get(
     '/setup-status',
     {
-      config: { rateLimit: { max: 30, timeWindow: '15 minutes' } },
+      // Every page load asks for this, also for people who are signed in.
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     },
     async () => {
-      const result = await db.select({ id: users.id }).from(users).limit(1);
-      return { setupRequired: result.length === 0 };
+      const setupRequired = !(await ownerExists());
+      return bootstrapStatusSchema.parse({
+        setupRequired,
+        ...(setupRequired && setupCode !== null ? { setupCodeRequired: true } : {}),
+      });
     },
   );
 
@@ -55,6 +89,18 @@ export function authRoutes(app: FastifyInstance): void {
       }
 
       const input = inputResult.data;
+      if (
+        setupCode !== null &&
+        !timingSafeHashEqual(hashSessionToken(input.setupCode ?? ''), hashSessionToken(setupCode))
+      ) {
+        if (await ownerExists()) return setupComplete(reply);
+        request.log.warn({ sourceIp: request.ip }, 'Owner setup was tried with a wrong code');
+        return reply.code(403).send({
+          error: 'SETUP_CODE_REQUIRED',
+          message:
+            'The setup code is not correct. DockPilot writes it to its server log at startup.',
+        });
+      }
       const passwordHash = await hashPassword(input.password);
       const token = createSessionToken();
       const tokenHash = hashSessionToken(token);
@@ -102,10 +148,7 @@ export function authRoutes(app: FastifyInstance): void {
         return { organizationId: organization.id, createdUser };
       });
 
-      if (!result)
-        return reply
-          .code(403)
-          .send({ error: 'SETUP_COMPLETE', message: 'Initial setup has already been completed.' });
+      if (!result) return setupComplete(reply);
 
       const safeUser = safeUserSchema.parse({
         id: result.createdUser.id,

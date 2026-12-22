@@ -1,9 +1,5 @@
-import { config } from 'dotenv';
-import { fileURLToPath } from 'node:url';
+import './src/lib/load-env.ts';
 import { defineConfig } from 'drizzle-kit';
-
-config({ path: fileURLToPath(new URL('../../.env', import.meta.url)) });
-config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
 
 if (!process.env.DATABASE_URL) {
   throw new Error(

@@ -1,11 +1,7 @@
-import { config } from 'dotenv';
-import { resolve } from 'node:path';
+import '../lib/load-env.js';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import * as schema from './schema.js';
-
-config({ path: resolve(process.cwd(), '../../.env') });
-config({ path: resolve(process.cwd(), '.env') });
 
 const connectionString = process.env.DATABASE_URL;
 

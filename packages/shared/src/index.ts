@@ -19,6 +19,7 @@ export const healthResponseSchema = z
 export const bootstrapStatusSchema = z
   .object({
     setupRequired: z.boolean(),
+    setupCodeRequired: z.boolean().optional(),
   })
   .strict();
 
@@ -35,6 +36,7 @@ export const setupAccountSchema = z
       ),
     name: z.string().trim().min(1).max(80),
     organizationName: z.string().trim().min(1).max(100),
+    setupCode: z.string().trim().max(64).optional(),
   })
   .strict();
 

@@ -57,6 +57,7 @@ interface OperationalStatus {
 export default function App() {
   const [user, setUser] = useState<SafeUser | null>(null);
   const [authMode, setAuthMode] = useState<AuthMode>('setup');
+  const [setupCodeRequired, setSetupCodeRequired] = useState(false);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [serverStatus, setServerStatus] = useState<ServerStatus>('checking');
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -74,10 +75,11 @@ export default function App() {
     setLoadState('loading');
     setGlobalError(null);
     try {
-      const [setupRequired, session] = await Promise.all([fetchSetupStatus(), fetchSession()]);
+      const [setup, session] = await Promise.all([fetchSetupStatus(), fetchSession()]);
       await refreshServerStatus();
       setUser(session);
-      setAuthMode(setupRequired ? 'setup' : 'login');
+      setAuthMode(setup.required ? 'setup' : 'login');
+      setSetupCodeRequired(setup.codeRequired);
       setLoadState('ready');
     } catch (error) {
       setGlobalError(
@@ -115,6 +117,7 @@ export default function App() {
     return (
       <AuthenticationScreen
         initialMode={authMode}
+        setupCodeRequired={setupCodeRequired}
         onAuthenticated={(authenticatedUser) => {
           setUser(authenticatedUser);
           setAuthMode('login');
@@ -228,6 +231,7 @@ function ConnectionError({ message, retry }: { message: string; retry: () => voi
 
 function AuthenticationScreen({
   initialMode,
+  setupCodeRequired,
   onAuthenticated,
   setGlobalError,
   globalError,
@@ -235,6 +239,7 @@ function AuthenticationScreen({
   initialize,
 }: {
   initialMode: AuthMode;
+  setupCodeRequired: boolean;
   onAuthenticated: (user: SafeUser) => void;
   setGlobalError: (error: string | null) => void;
   globalError: string | null;
@@ -248,6 +253,7 @@ function AuthenticationScreen({
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [organizationName, setOrganizationName] = useState('');
+  const [setupCode, setSetupCode] = useState('');
 
   async function submit(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -257,7 +263,13 @@ function AuthenticationScreen({
     try {
       const authenticatedUser =
         mode === 'setup'
-          ? await createFirstOwner({ email, password, name, organizationName })
+          ? await createFirstOwner({
+              email,
+              password,
+              name,
+              organizationName,
+              ...(setupCodeRequired ? { setupCode } : {}),
+            })
           : await logIn({ email, password });
       setPassword('');
       onAuthenticated(authenticatedUser);
@@ -367,6 +379,18 @@ function AuthenticationScreen({
           >
             {mode === 'setup' && (
               <>
+                {setupCodeRequired && (
+                  <FormField
+                    id="setup-code"
+                    label="SETUP CODE"
+                    value={setupCode}
+                    setValue={setSetupCode}
+                    placeholder="Printed in the API server log"
+                    autoComplete="off"
+                    maxLength={64}
+                    required
+                  />
+                )}
                 <FormField
                   id="full-name"
                   label="YOUR NAME"

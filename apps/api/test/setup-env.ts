@@ -1,9 +1,10 @@
-import { config } from 'dotenv';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 
-config({ path: fileURLToPath(new URL('../../../.env', import.meta.url)) });
+const envFile = fileURLToPath(new URL('../../../.env', import.meta.url));
+if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 // Deterministic fixture socket so the Docker endpoint allowlist (read at module load) admits it.
 process.env.DOCKPILOT_DOCKER_SOCKETS = path.join(os.tmpdir(), 'dockpilot-test-docker.sock');

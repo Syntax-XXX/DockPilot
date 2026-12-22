@@ -27,8 +27,13 @@ export interface ToolOutcome {
   structuredContent: Record<string, unknown> | null;
 }
 
+/** Only the table owner can do this; the guard is back before the transaction ends. */
 export async function resetDatabase(): Promise<void> {
-  await client`TRUNCATE TABLE audit_logs, ai_approvals, ai_credentials, sessions, users, organizations CASCADE`;
+  await client.begin(async (transaction) => {
+    await transaction`ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_no_truncate_trg`;
+    await transaction`TRUNCATE TABLE audit_logs, ai_approvals, ai_credentials, sessions, users, organizations CASCADE`;
+    await transaction`ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_no_truncate_trg`;
+  });
 }
 
 export function resetRateLimiters(): void {
