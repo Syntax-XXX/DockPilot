@@ -64,21 +64,6 @@ export async function listSessions(
   };
 }
 
-export async function sessionExistsInOrganization(input: {
-  organizationId: string;
-  sessionId: string;
-  executor?: DbExecutor;
-}): Promise<boolean> {
-  const executor = input.executor ?? db;
-  const rows = await executor
-    .select({ id: sessions.id })
-    .from(sessions)
-    .innerJoin(users, eq(users.id, sessions.userId))
-    .where(and(eq(sessions.id, input.sessionId), eq(users.organizationId, input.organizationId)))
-    .limit(1);
-  return rows.length > 0;
-}
-
 export async function revokeSession(input: RevokeSessionInput): Promise<{ id: string }> {
   const executor = input.executor ?? db;
   const deleted = await executor

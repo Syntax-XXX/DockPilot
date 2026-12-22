@@ -1,8 +1,7 @@
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { hosts as hostsTable, containers as containersTable } from '../db/schema.js';
 import {
-  dockerVersion,
   isSameDockerSocket,
   parseDockerEndpoint,
   verifyDockerSocket,
@@ -86,6 +85,17 @@ function toHostView(row: HostRow): HostView {
   };
 }
 
+/**
+ * Serializes every change to which engines an organization may use. Without it, a host could be
+ * registered for a socket in the moment between checking for a disabled host and inserting the
+ * new one. Take the lock after probing the engine, so a slow engine does not block the others.
+ */
+async function lockEngineAssignments(executor: DbExecutor, organizationId: string): Promise<void> {
+  await executor.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`dockpilot:hosts:${organizationId}`}, 0))`,
+  );
+}
+
 export interface CreateHostServiceInput extends CreateHostInput {
   organizationId: string;
   createdByUserId: string | null;
@@ -114,6 +124,11 @@ async function refuseDisabledEngine(
   }
 }
 
+/** Fits the 40 character column; distribution packages can report long version strings. */
+function formatEngineVersion(version: { Version: string; Arch: string }): string {
+  return `${version.Version}@${version.Arch}`.slice(0, 40);
+}
+
 /** Host names are unique per organization; report a clash instead of an internal error. */
 function translateHostNameClash(error: unknown): unknown {
   for (let cause = error; cause instanceof Error; cause = cause.cause) {
@@ -131,25 +146,30 @@ function translateHostNameClash(error: unknown): unknown {
 export async function createHost(input: CreateHostServiceInput): Promise<{ host: HostView }> {
   const executor = input.executor ?? db;
   const endpoint = parseDockerEndpoint(input.endpoint);
+  // Checked first so a disabled engine is not even contacted, and again under the lock.
   await refuseDisabledEngine(executor, input.organizationId, endpoint);
   const version = await verifyDockerSocket(endpoint);
-  const dockerVersionStr = `${version.Version}@${version.Arch}`;
 
   const inserted = await executor
-    .insert(hostsTable)
-    .values({
-      organizationId: input.organizationId,
-      createdByUserId: input.createdByUserId,
-      name: input.name,
-      description: input.description ?? null,
-      endpoint: input.endpoint,
-      status: 'healthy',
-      dockerVersion: dockerVersionStr,
-      labels: input.labels ?? null,
-      metadata: input.metadata ?? null,
-      lastSeenAt: new Date(),
+    .transaction(async (transaction) => {
+      await lockEngineAssignments(transaction, input.organizationId);
+      await refuseDisabledEngine(transaction, input.organizationId, endpoint);
+      return transaction
+        .insert(hostsTable)
+        .values({
+          organizationId: input.organizationId,
+          createdByUserId: input.createdByUserId,
+          name: input.name,
+          description: input.description ?? null,
+          endpoint: input.endpoint,
+          status: 'healthy',
+          dockerVersion: formatEngineVersion(version),
+          labels: input.labels ?? null,
+          metadata: input.metadata ?? null,
+          lastSeenAt: new Date(),
+        })
+        .returning(hostColumns);
     })
-    .returning(hostColumns)
     .catch((error: unknown) => {
       throw translateHostNameClash(error);
     });
@@ -227,33 +247,44 @@ export interface UpdateHostInput {
 
 export async function updateHost(input: UpdateHostInput): Promise<HostView> {
   const executor = input.executor ?? db;
-  const patch: Record<string, unknown> = { updatedAt: new Date() };
+  const patch: Partial<typeof hostsTable.$inferInsert> = { updatedAt: new Date() };
 
   if (input.name !== undefined) patch.name = input.name;
   if (input.description !== undefined) patch.description = input.description;
   if (input.labels !== undefined) patch.labels = input.labels;
   if (input.metadata !== undefined) patch.metadata = input.metadata;
 
+  let endpoint: DockerEndpoint | null = null;
   if (input.endpoint !== undefined) {
-    const parsedEndpoint = parseDockerEndpoint(input.endpoint);
-    const current = await getHost({ ...input, executor });
-    await refuseDisabledEngine(executor, input.organizationId, parsedEndpoint, input.hostId);
-    const version = await verifyDockerSocket(parsedEndpoint);
+    endpoint = parseDockerEndpoint(input.endpoint);
+    await getHost({ ...input, executor });
+    await refuseDisabledEngine(executor, input.organizationId, endpoint, input.hostId);
+    const version = await verifyDockerSocket(endpoint);
     patch.endpoint = input.endpoint;
-    patch.dockerVersion = `${version.Version}@${version.Arch}`;
-    // Changing the endpoint must not re-enable a host an administrator disabled.
-    if (current.status !== 'disabled') patch.status = 'healthy';
+    patch.dockerVersion = formatEngineVersion(version);
+    patch.lastSeenAt = new Date();
     patch.lastErrorAt = null;
     patch.lastError = null;
   }
 
   const updated = await executor
-    .update(hostsTable)
-    .set(patch)
-    .where(
-      and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
-    )
-    .returning(hostColumns)
+    .transaction(async (transaction) => {
+      if (endpoint !== null) {
+        await lockEngineAssignments(transaction, input.organizationId);
+        await refuseDisabledEngine(transaction, input.organizationId, endpoint, input.hostId);
+        // Changing the endpoint must not re-enable a host an administrator disabled, so the
+        // status is read under the lock and not before the engine was probed.
+        const current = await getHost({ ...input, executor: transaction });
+        if (current.status !== 'disabled') patch.status = 'healthy';
+      }
+      return transaction
+        .update(hostsTable)
+        .set(patch)
+        .where(
+          and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
+        )
+        .returning(hostColumns);
+    })
     .catch((error: unknown) => {
       throw translateHostNameClash(error);
     });
@@ -269,23 +300,28 @@ export interface DisableHostInput {
   executor?: DbExecutor;
 }
 
+/** Works from every status: an unreachable engine must not keep a host from being suspended. */
 export async function disableHost(input: DisableHostInput): Promise<HostView> {
   const executor = input.executor ?? db;
-  const updated = await executor
-    .update(hostsTable)
-    .set({ status: 'disabled', updatedAt: new Date() })
-    .where(
-      and(
-        eq(hostsTable.id, input.hostId),
-        eq(hostsTable.organizationId, input.organizationId),
-        eq(hostsTable.status, 'healthy'),
-      ),
-    )
-    .returning(hostColumns);
+  const updated = await executor.transaction(async (transaction) => {
+    await lockEngineAssignments(transaction, input.organizationId);
+    return transaction
+      .update(hostsTable)
+      .set({ status: 'disabled', updatedAt: new Date() })
+      .where(
+        and(
+          eq(hostsTable.id, input.hostId),
+          eq(hostsTable.organizationId, input.organizationId),
+          ne(hostsTable.status, 'disabled'),
+        ),
+      )
+      .returning(hostColumns);
+  });
 
   const row = updated[0];
-  if (!row) throw notFoundError('The host does not exist or is not healthy.');
-  return toHostView(row);
+  if (row) return toHostView(row);
+  const existing = await getHost({ ...input, executor });
+  throw conflictError(`Host ${existing.name} is already disabled.`);
 }
 
 export interface EnableHostInput {
@@ -294,19 +330,54 @@ export interface EnableHostInput {
   executor?: DbExecutor;
 }
 
+/**
+ * Lifts the suspension and reports what the engine answers right now. An engine that does not
+ * answer leaves the host enabled in the `error` state instead of claiming it is healthy.
+ */
 export async function enableHost(input: EnableHostInput): Promise<HostView> {
   const executor = input.executor ?? db;
-  const updated = await executor
-    .update(hostsTable)
-    .set({ status: 'healthy', updatedAt: new Date() })
-    .where(
-      and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
-    )
-    .returning(hostColumns);
+  const host = await getHost({ ...input, executor });
+  const probe = await probeEngine(host.endpoint);
+  const updated = await executor.transaction(async (transaction) => {
+    await lockEngineAssignments(transaction, input.organizationId);
+    return transaction
+      .update(hostsTable)
+      .set(probe)
+      .where(
+        and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
+      )
+      .returning(hostColumns);
+  });
 
   const row = updated[0];
   if (!row) throw notFoundError('The host does not exist.');
   return toHostView(row);
+}
+
+/** Contacts the engine and returns the host columns that describe the outcome. */
+async function probeEngine(
+  storedEndpoint: string,
+): Promise<Partial<typeof hostsTable.$inferInsert>> {
+  const now = new Date();
+  try {
+    const version = await verifyDockerSocket(parseDockerEndpoint(storedEndpoint));
+    return {
+      status: 'healthy',
+      dockerVersion: formatEngineVersion(version),
+      lastSeenAt: now,
+      lastErrorAt: null,
+      lastError: null,
+      updatedAt: now,
+    };
+  } catch (error) {
+    const lastError = error instanceof Error ? error.message : 'Docker engine unreachable';
+    return {
+      status: 'error',
+      lastErrorAt: now,
+      lastError: lastError.slice(0, 500),
+      updatedAt: now,
+    };
+  }
 }
 
 export interface RemoveHostInput {
@@ -332,22 +403,6 @@ export async function removeHost(input: RemoveHostInput): Promise<void> {
     );
 }
 
-export async function hostExists(input: {
-  organizationId: string;
-  hostId: string;
-  executor?: DbExecutor;
-}): Promise<boolean> {
-  const executor = input.executor ?? db;
-  const rows = await executor
-    .select({ id: hostsTable.id })
-    .from(hostsTable)
-    .where(
-      and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
-    )
-    .limit(1);
-  return rows.length > 0;
-}
-
 /**
  * Loads a host and refuses it when an administrator has disabled it, so disabling a host
  * also suspends every Docker operation that would otherwise reach the engine through it.
@@ -361,6 +416,13 @@ export async function getOperableHost(input: {
   if (host.status === 'disabled') {
     throw conflictError(`Host ${host.name} is disabled. Enable it before running Docker actions.`);
   }
+  // Two hosts can point at the same socket. Disabling one suspends the engine for both.
+  await refuseDisabledEngine(
+    input.executor ?? db,
+    input.organizationId,
+    parseDockerEndpoint(host.endpoint),
+    host.id,
+  );
   return host;
 }
 
@@ -378,37 +440,31 @@ export async function refreshHost(input: RefreshHostInput): Promise<HostView> {
   // Docker engine answers a probe.
   if (host.status === 'disabled') return host;
 
-  const endpoint = parseDockerEndpoint(host.endpoint);
-
-  try {
-    await verifyDockerSocket(endpoint);
-    const version = await dockerVersion(endpoint);
-    const dockerVersionStr = `${version.Version}@${version.Arch}`;
-    await executor
-      .update(hostsTable)
-      .set({
-        status: 'healthy',
-        dockerVersion: dockerVersionStr,
-        lastSeenAt: new Date(),
-        lastErrorAt: null,
-        lastError: null,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(hostsTable.id, host.id), ne(hostsTable.status, 'disabled')));
-  } catch (error) {
-    const lastError = error instanceof Error ? error.message : 'Docker engine unreachable';
-    await executor
-      .update(hostsTable)
-      .set({
-        status: 'error',
-        lastErrorAt: new Date(),
-        lastError: lastError.slice(0, 500),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(hostsTable.id, host.id), ne(hostsTable.status, 'disabled')));
-  }
+  await executor
+    .update(hostsTable)
+    .set(await probeEngine(host.endpoint))
+    .where(and(eq(hostsTable.id, host.id), ne(hostsTable.status, 'disabled')));
 
   return await getHost({ ...input, executor });
+}
+
+// The stored enum has no 'unknown' member, and the engine reports only a handful of
+// values, so normalize anything unexpected to a state the row can actually hold.
+const PERSISTED_STATES = [
+  'created',
+  'running',
+  'paused',
+  'restarting',
+  'removing',
+  'exited',
+  'dead',
+] as const;
+type PersistedState = (typeof PERSISTED_STATES)[number];
+
+export function toPersistedState(status: string): PersistedState {
+  return (PERSISTED_STATES as readonly string[]).includes(status)
+    ? (status as PersistedState)
+    : 'exited';
 }
 
 export interface SyncHostContainersInput {
@@ -424,6 +480,10 @@ export async function syncHostContainers(
   const host = await getOperableHost(input);
 
   const endpoint = parseDockerEndpoint(host.endpoint);
+  // Concurrent syncs of one host would both insert the same new container.
+  await executor.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`dockpilot:sync:${host.id}`}, 0))`,
+  );
   const dockerContainers = await listContainers(endpoint, true);
 
   const existingContainers = await executor
@@ -444,14 +504,14 @@ export async function syncHostContainers(
   const now = new Date();
 
   for (const dc of dockerContainers) {
-    const firstName = dc.Names[0];
-    const name = firstName && firstName !== '/' ? firstName : null;
+    // The engine reports no names for a container that is being removed, and image references
+    // can be longer than the column. Neither may make the whole sync fail.
+    const firstName = (dc.Names as string[] | null)?.[0];
     const fields = {
-      name,
-      image: dc.Image,
-      state: dc.State as
-        'created' | 'running' | 'paused' | 'restarting' | 'removing' | 'exited' | 'dead',
-      status: dc.Status,
+      name: firstName && firstName !== '/' ? firstName.slice(0, 255) : null,
+      image: dc.Image.slice(0, 255),
+      state: toPersistedState(dc.State),
+      status: dc.Status.slice(0, 120),
       created: dc.Created.toString(),
       labels: dc.Labels,
       ports: dc.Ports,

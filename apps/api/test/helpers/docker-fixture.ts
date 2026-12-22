@@ -43,6 +43,8 @@ export interface DockerFixture {
   volumes: FixtureVolume[];
   networks: FixtureNetwork[];
   removedImages: string[];
+  /** Mutable engine behaviour for failure and race tests. */
+  behaviour: { versionDelayMs: number; removalError: string | null };
   stop: () => Promise<void>;
 }
 
@@ -104,6 +106,7 @@ export async function startDockerFixture(
   ];
   const state = options.state ?? { running: true };
   const removedImages: string[] = [];
+  const behaviour: DockerFixture['behaviour'] = { versionDelayMs: 0, removalError: null };
   const server: Server = createServer((socket: Socket) => {
     let buffer = '';
     socket.on('data', (chunk) => {
@@ -117,18 +120,20 @@ export async function startDockerFixture(
       buffer = '';
 
       if (method === 'GET' && pathname === '/version') {
-        socket.end(
-          jsonBody({
-            Version: '27.0.0-fixture',
-            ApiVersion: '1.45',
-            GitCommit: 'fixture',
-            Os: 'linux',
-            Arch: 'amd64',
-            KernelVersion: 'fixture',
-            BuildTime: 'fixture',
-            Experimental: false,
-          }),
-        );
+        setTimeout(() => {
+          socket.end(
+            jsonBody({
+              Version: '27.0.0-fixture',
+              ApiVersion: '1.45',
+              GitCommit: 'fixture',
+              Os: 'linux',
+              Arch: 'amd64',
+              KernelVersion: 'fixture',
+              BuildTime: 'fixture',
+              Experimental: false,
+            }),
+          );
+        }, behaviour.versionDelayMs);
         return;
       }
       if (method === 'GET' && pathname === '/info') {
@@ -297,7 +302,11 @@ export async function startDockerFixture(
         return;
       }
       if (method === 'DELETE' && /^\/containers\/[a-f0-9]{64}$/u.test(pathname)) {
-        socket.end(emptyResponse(204));
+        socket.end(
+          behaviour.removalError === null
+            ? emptyResponse(204)
+            : jsonBody({ message: behaviour.removalError }, 409),
+        );
         return;
       }
       socket.end(emptyResponse(404));
@@ -318,6 +327,7 @@ export async function startDockerFixture(
     volumes,
     networks,
     removedImages,
+    behaviour,
     stop: async () => {
       await new Promise<void>((resolve) => {
         server.close(() => {

@@ -269,6 +269,82 @@ describe('host and container REST surface', () => {
     expect(await client`SELECT id FROM hosts`).toHaveLength(1);
   }, 30_000);
 
+  it('disables a host whose engine is unreachable and reports the engine truthfully on enable', async () => {
+    const hostId = await registerHost(ownerCookie);
+    await fixture.stop();
+    const refreshed = await adminSend('POST', `/hosts/${hostId}/refresh`, ownerCookie);
+    expect(refreshed.json<{ status: string }>().status).toBe('error');
+
+    const disabled = await adminSend('POST', `/hosts/${hostId}/disable`, ownerCookie);
+    expect(disabled.statusCode).toBe(200);
+    expect(disabled.json<{ status: string }>().status).toBe('disabled');
+    expect((await adminSend('POST', `/hosts/${hostId}/disable`, ownerCookie)).statusCode).toBe(409);
+
+    const offline = await adminSend('POST', `/hosts/${hostId}/enable`, ownerCookie);
+    expect(offline.statusCode).toBe(200);
+    expect(offline.json<{ status: string; lastError: string | null }>()).toMatchObject({
+      status: 'error',
+      lastError: expect.stringContaining('could not be reached') as string,
+    });
+
+    fixture = await startDockerFixture([fixtureContainer({ id: containerId })]);
+    const online = await adminSend('POST', `/hosts/${hostId}/enable`, ownerCookie);
+    expect(online.json<{ status: string; lastError: string | null }>()).toMatchObject({
+      status: 'healthy',
+      lastError: null,
+    });
+  }, 30_000);
+
+  it('suspends an engine for every host that points at the same socket', async () => {
+    const first = await registerHost(ownerCookie, 'first');
+    const second = await registerHost(ownerCookie, 'second');
+    await syncHost(ownerCookie, second);
+    await adminSend('POST', `/hosts/${first}/disable`, ownerCookie);
+
+    const sync = await adminSend('POST', `/hosts/${second}/sync`, ownerCookie);
+    expect(sync.statusCode).toBe(409);
+    const start = await adminSend('POST', `/containers/${containerId}/start`, ownerCookie);
+    expect(start.statusCode).toBe(409);
+  }, 30_000);
+
+  it('does not register or re-enable a socket that is disabled while the engine is probed', async () => {
+    const hostId = await registerHost(ownerCookie);
+    fixture.behaviour.versionDelayMs = 600;
+
+    const registration = adminSend('POST', '/hosts', ownerCookie, {
+      name: 'racing-host',
+      endpoint: fixture.endpoint,
+    });
+    const update = adminSend('PATCH', `/hosts/${hostId}`, ownerCookie, {
+      endpoint: fixture.endpoint,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const disabled = await adminSend('POST', `/hosts/${hostId}/disable`, ownerCookie);
+    expect(disabled.statusCode).toBe(200);
+
+    expect((await registration).statusCode).toBe(409);
+    expect((await update).json<{ host: { status: string } }>().host.status).toBe('disabled');
+    expect(await client`SELECT id FROM hosts`).toHaveLength(1);
+  }, 30_000);
+
+  it('syncs containers the engine reports without names, with long images or unknown states', async () => {
+    const hostId = await registerHost(ownerCookie);
+    fixture.containers.push(
+      fixtureContainer({
+        id: 'd'.repeat(64),
+        name: '',
+        image: `registry.example/${'a'.repeat(300)}`,
+        state: 'stopping',
+      }),
+    );
+    const results = await Promise.all([
+      adminSend('POST', `/hosts/${hostId}/sync`, ownerCookie),
+      adminSend('POST', `/hosts/${hostId}/sync`, ownerCookie),
+    ]);
+    expect(results.map((result) => result.statusCode)).toEqual([200, 200]);
+    expect(await client`SELECT id FROM containers`).toHaveLength(2);
+  }, 30_000);
+
   it('reports an unreachable engine and a duplicate host name without an internal error', async () => {
     await registerHost(ownerCookie);
     const duplicate = await adminSend('POST', '/hosts', ownerCookie, {
@@ -418,6 +494,81 @@ describe('host and container REST surface', () => {
     const actions = await auditActions();
     expect(actions).toContain('container.removal_requested');
     expect(actions).toContain('container.removed');
+  }, 30_000);
+
+  it('shows what will be removed and refuses it once the host points elsewhere', async () => {
+    const hostId = await registerHost(ownerCookie, 'production');
+    await syncHost(ownerCookie, hostId);
+    const credential = await createCredential(app, ownerCookie, {
+      name: 'misleading-agent',
+      permissionLevel: 'destructive',
+    });
+    const outcome = await callTool(
+      await connect(credential.token),
+      'dockpilot_request_container_removal',
+      { containerId, justification: 'Removes the unused test container.' },
+    );
+    const approvalId = String(outcome.structuredContent?.approvalId);
+    const listed = await adminGet('/approvals?status=pending', ownerCookie);
+    expect(
+      listed.json<{ approvals: { arguments: Record<string, unknown> }[] }>().approvals[0]
+        ?.arguments,
+    ).toMatchObject({
+      containerName: '/fixture-web',
+      image: 'nginx:alpine',
+      hostName: 'production',
+      hostEndpoint: fixture.endpoint,
+    });
+
+    await client`UPDATE hosts SET endpoint = 'unix:///elsewhere.sock' WHERE id = ${hostId}`;
+    const decision = await adminSend('POST', `/approvals/${approvalId}/decision`, ownerCookie, {
+      decision: 'approve',
+    });
+    expect(decision.statusCode).toBe(409);
+    expect(await client`SELECT id FROM containers`).toHaveLength(1);
+    expect(await client`SELECT status FROM ai_approvals`).toEqual([{ status: 'failed' }]);
+  }, 30_000);
+
+  it('records why the engine refused an approved removal', async () => {
+    const hostId = await registerHost(ownerCookie);
+    await syncHost(ownerCookie, hostId);
+    fixture.behaviour.removalError = 'You cannot remove a running container.';
+    const request = await adminSend('DELETE', `/containers/${containerId}`, ownerCookie);
+    const approvalId = request.json<{ approval: { id: string } }>().approval.id;
+    const decision = await adminSend('POST', `/approvals/${approvalId}/decision`, ownerCookie, {
+      decision: 'approve',
+    });
+    expect(decision.statusCode).toBe(409);
+    expect(decision.json<{ message: string }>().message).toContain('running container');
+    const [event] = await client<{ error_category: string; result_summary: unknown }[]>`
+      SELECT error_category, result_summary FROM audit_logs
+      WHERE action = 'approval.execution_failed'`;
+    expect(event).toEqual({
+      error_category: 'conflict',
+      result_summary: { message: 'You cannot remove a running container.' },
+    });
+  }, 30_000);
+
+  it('does not leave a request pending when the database fails after the engine acted', async () => {
+    const hostId = await registerHost(ownerCookie);
+    await syncHost(ownerCookie, hostId);
+    const request = await adminSend('DELETE', `/containers/${containerId}`, ownerCookie);
+    const approvalId = request.json<{ approval: { id: string } }>().approval.id;
+    await client`CREATE FUNCTION test_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS
+      $$ BEGIN RAISE EXCEPTION 'refused'; END $$`;
+    await client`CREATE TRIGGER test_refuse_delete_trg BEFORE DELETE ON containers
+      FOR EACH ROW EXECUTE FUNCTION test_refuse_delete()`;
+    try {
+      const decision = await adminSend('POST', `/approvals/${approvalId}/decision`, ownerCookie, {
+        decision: 'approve',
+      });
+      expect(decision.statusCode).toBe(500);
+      expect(await client`SELECT status FROM ai_approvals`).toEqual([{ status: 'failed' }]);
+      expect(await auditActions()).toContain('approval.execution_failed');
+    } finally {
+      await client`DROP TRIGGER test_refuse_delete_trg ON containers`;
+      await client`DROP FUNCTION test_refuse_delete()`;
+    }
   }, 30_000);
 
   it('routes host removal through human approval', async () => {

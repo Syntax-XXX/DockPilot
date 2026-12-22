@@ -1206,7 +1206,8 @@ function ApprovalsPanel() {
                 <strong>Tool</strong> <span className="admin-mono">{approval.toolName}</span>
               </span>
               <span>
-                <strong>Target</strong>{' '}
+                <strong>Target</strong> {describeTarget(approval)}
+                <br />
                 <span className="admin-mono">
                   {approval.targetType}:{approval.targetId}
                 </span>
@@ -1224,7 +1225,9 @@ function ApprovalsPanel() {
               )}
             </div>
             {approval.justification !== null && (
-              <blockquote className="approval-justification">{approval.justification}</blockquote>
+              <blockquote className="approval-justification">
+                <strong>Reason given by the requester:</strong> {approval.justification}
+              </blockquote>
             )}
             {approval.status === 'pending' ? (
               <div className="approval-actions">
@@ -1268,7 +1271,11 @@ function ApprovalsPanel() {
             ) : (
               <p className="admin-cell-detail">
                 {approval.decisionNote === null || approval.decisionNote === ''
-                  ? `Decided by an administrator.`
+                  ? approval.status === 'expired'
+                    ? 'Expired without a decision. Nothing was executed.'
+                    : approval.status === 'failed'
+                      ? 'Approved, but the action failed. The audit log has the reason.'
+                      : 'Decided by an administrator.'
                   : `Note: ${approval.decisionNote}`}
               </p>
             )}
@@ -1290,4 +1297,31 @@ function ApprovalsPanel() {
       )}
     </AdminPanel>
   );
+}
+
+/** Names come from DockPilot's records at request time, not from the requester's text. */
+function describeTarget(approval: ApprovalView): string {
+  const { arguments: details } = approval;
+  const text = (key: string): string | null => {
+    const value = details[key];
+    return typeof value === 'string' && value !== '' ? value : null;
+  };
+  const tags = Array.isArray(details.imageTags) ? details.imageTags.join(', ') : null;
+  const parts = [
+    text('containerName')?.replace(/^\//u, '') ??
+      text('credentialName') ??
+      text('userEmail') ??
+      (tags === '' ? null : tags),
+    text('image'),
+    text('state'),
+  ].filter((part) => part !== null);
+  const hostName = text('hostName');
+  if (hostName !== null) {
+    parts.push(
+      `host ${hostName} (${text('hostEndpoint') ?? 'unknown endpoint'}${
+        text('hostStatus') === 'disabled' ? ', disabled' : ''
+      })`,
+    );
+  }
+  return parts.length === 0 ? 'No details were recorded.' : parts.join(' · ');
 }

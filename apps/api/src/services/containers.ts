@@ -15,7 +15,7 @@ import {
 import { keysetAfter } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { notFoundError, validationError } from '../lib/errors.js';
-import { getOperableHost } from './hosts.js';
+import { getOperableHost, toPersistedState } from './hosts.js';
 import type { ContainerView, ContainerLogView } from '@dockpilot/shared';
 
 const containerColumns = {
@@ -157,25 +157,6 @@ function formatDockerStatus(inspect: ContainerInspect): string {
   const finishedAt = state.FinishedAt;
   const when = finishedAt && !finishedAt.startsWith('0001') ? ` (since ${finishedAt})` : '';
   return `Exited (${String(state.ExitCode ?? 0)})${when}`;
-}
-
-// The stored enum has no 'unknown' member, and the engine reports only a handful of
-// values, so normalize anything unexpected to a state the row can actually hold.
-const PERSISTED_STATES = [
-  'created',
-  'running',
-  'paused',
-  'restarting',
-  'removing',
-  'exited',
-  'dead',
-] as const;
-type PersistedState = (typeof PERSISTED_STATES)[number];
-
-function toPersistedState(status: string): PersistedState {
-  return (PERSISTED_STATES as readonly string[]).includes(status)
-    ? (status as PersistedState)
-    : 'exited';
 }
 
 // The engine's state is authoritative: after a lifecycle action, persist what Docker

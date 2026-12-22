@@ -4,6 +4,8 @@ import path from 'node:path';
 
 const DOCKER_DEFAULT_ALLOWLIST = ['/var/run/docker.sock', '/run/docker.sock'];
 const DOCKER_REQUEST_TIMEOUT_MS = 5000;
+// Deleting layers takes the engine far longer than answering a query.
+const DOCKER_REMOVAL_TIMEOUT_MS = 60_000;
 const DOCKER_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const DOCKER_MAX_LOG_BYTES = 256 * 1024;
 
@@ -254,11 +256,22 @@ function realSocketPath(socketPath: string): string {
   }
 }
 
-/** Compares resolved paths, because /var/run is usually a symlink to /run. */
+/**
+ * Compares resolved paths, because /var/run is usually a symlink to /run, and the file identity,
+ * because a hard link or a second bind mount reaches the same engine under another path.
+ */
 export function isSameDockerSocket(endpoint: DockerEndpoint, storedEndpoint: string): boolean {
   const stored = DOCKER_ENDPOINT_PATTERN.exec(storedEndpoint.trim())?.[1];
   if (stored === undefined) return false;
-  return realSocketPath(path.resolve(stored)) === realSocketPath(endpoint.socketPath);
+  const storedPath = path.resolve(stored);
+  if (realSocketPath(storedPath) === realSocketPath(endpoint.socketPath)) return true;
+  try {
+    const first = fs.statSync(storedPath);
+    const second = fs.statSync(endpoint.socketPath);
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return false;
+  }
 }
 
 async function dockerRequest(
@@ -667,6 +680,8 @@ export async function removeContainer(
     endpoint,
     'DELETE',
     `/containers/${containerId}?force=${force ? '1' : '0'}&v=0`,
+    undefined,
+    DOCKER_REMOVAL_TIMEOUT_MS,
   );
   if (status !== 204) {
     throw new DockerApiError(status, `Failed to remove container: ${String(status)}.`);
@@ -721,6 +736,8 @@ export async function removeImage(
     endpoint,
     'DELETE',
     `/images/${encodeURIComponent(imageId)}?force=${force ? '1' : '0'}&noprune=0`,
+    undefined,
+    DOCKER_REMOVAL_TIMEOUT_MS,
   );
   if (status !== 200 && status !== 204) {
     throw new DockerApiError(status, `Failed to remove image: ${String(status)}.`);

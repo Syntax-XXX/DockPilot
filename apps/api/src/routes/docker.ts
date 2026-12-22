@@ -52,6 +52,7 @@ import {
   runHostDiagnostics,
 } from '../services/docker-insights.js';
 import { createApproval } from '../services/approvals.js';
+import { containerTarget, hostTarget, imageTarget } from '../services/approval-targets.js';
 
 const containerIdSchema = z
   .string()
@@ -307,7 +308,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         permissionLevel: 'destructive',
         targetType: 'host',
         targetId: host.id,
-        args: { hostId: host.id },
+        args: hostTarget(host),
         justification: body.data.justification ?? `Administrator removal of host ${host.name}.`,
         executor: transaction,
       });
@@ -450,7 +451,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         permissionLevel: 'destructive',
         targetType: 'container',
         targetId: container.containerId,
-        args: { containerId: container.containerId },
+        args: await containerTarget(transaction, user.organizationId, container),
         justification:
           body.data.justification ??
           `Administrator removal of container ${container.name ?? container.containerId}.`,
@@ -553,7 +554,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         permissionLevel: 'destructive',
         targetType: 'image',
         targetId: body.data.imageId,
-        args: { hostId: host.id, imageId: body.data.imageId },
+        args: await imageTarget(host, body.data.imageId),
         justification:
           body.data.justification ?? `Administrator removal of image ${body.data.imageId}.`,
         executor: transaction,

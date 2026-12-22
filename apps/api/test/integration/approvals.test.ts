@@ -718,6 +718,51 @@ describe('human approval for destructive AI actions', () => {
     expect(replay.statusCode).toBe(409);
   }, 30_000);
 
+  it('does not execute what a credential asked for before it was revoked or disabled', async () => {
+    for (const withdrawal of ['revoke', 'disable']) {
+      const credential = await createCredential(app, ownerCookie, {
+        name: `withdrawn-${withdrawal}`,
+        permissionLevel: 'destructive',
+      });
+      const targetSessionId = await createSessionFor(ownerId);
+      const mcpClient = await connect(credential.token);
+      const request = await requestSessionRevocation(mcpClient, targetSessionId, 'Contain it');
+      const approvalId = String(request.structuredContent?.approvalId);
+      await adminPost(`/ai-credentials/${credential.id}/${withdrawal}`, ownerCookie, {});
+
+      const approve = await adminPost(`/approvals/${approvalId}/decision`, ownerCookie, {
+        decision: 'approve',
+      });
+      expect(approve.statusCode).toBe(409);
+      expect(await sessionIds()).toContain(targetSessionId);
+      const reject = await adminPost(`/approvals/${approvalId}/decision`, ownerCookie, {
+        decision: 'reject',
+      });
+      expect(reject.statusCode).toBe(200);
+    }
+  }, 30_000);
+
+  it('executes once when two administrators approve at the same moment', async () => {
+    const credential = await createCredential(app, ownerCookie, {
+      name: 'double-approved',
+      permissionLevel: 'destructive',
+    });
+    const targetSessionId = await createSessionFor(ownerId);
+    const request = await requestSessionRevocation(
+      await connect(credential.token),
+      targetSessionId,
+      'Contain it',
+    );
+    const url = `/approvals/${String(request.structuredContent?.approvalId)}/decision`;
+    const decisions = await Promise.all(
+      Array.from({ length: 5 }, () => adminPost(url, ownerCookie, { decision: 'approve' })),
+    );
+    expect(decisions.map((decision) => decision.statusCode).sort()).toEqual([
+      200, 409, 409, 409, 409,
+    ]);
+    expect(await auditRows('session.revoked')).toHaveLength(1);
+  }, 30_000);
+
   it('refuses an expired approval and reports it as expired', async () => {
     const credential = await createCredential(app, ownerCookie, {
       name: 'expiring-agent',

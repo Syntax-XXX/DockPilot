@@ -14,7 +14,7 @@ import type { McpIdentity, McpRequestContext } from '../lib/identity.js';
 import { notFoundError } from '../lib/errors.js';
 import { getSystemStatus } from '../services/system-status.js';
 import { listUsers } from '../services/users.js';
-import { listSessions, sessionExistsInOrganization } from '../services/sessions.js';
+import { listSessions } from '../services/sessions.js';
 import {
   getAiCredential,
   listAiCredentials,
@@ -23,9 +23,14 @@ import {
 import { getAuditEvent, listAuditEvents } from '../services/audit-events.js';
 import { createApproval, listApprovals } from '../services/approvals.js';
 import {
+  containerTarget,
+  hostTarget,
+  imageTarget,
+  sessionTarget,
+} from '../services/approval-targets.js';
+import {
   createHost,
   getHost,
-  hostExists,
   listHosts,
   syncHostContainers,
   updateHost,
@@ -358,12 +363,12 @@ export const mcpToolRegistry = {
     outputSchema: mcpToolOutputSchemas.dockpilot_request_session_revocation,
     handler: async (input, context) => {
       const parsed = mcpToolInputSchemas.dockpilot_request_session_revocation.parse(input);
-      const exists = await sessionExistsInOrganization({
-        organizationId: context.identity.organizationId,
-        sessionId: parsed.sessionId,
-        executor: context.executor,
-      });
-      if (!exists) throw notFoundError('The session does not exist.');
+      const target = await sessionTarget(
+        context.executor,
+        context.identity.organizationId,
+        parsed.sessionId,
+      );
+      if (target === null) throw notFoundError('The session does not exist.');
       const approval = await createApproval({
         organizationId: context.identity.organizationId,
         requestedByCredentialId: context.identity.credentialId,
@@ -372,7 +377,7 @@ export const mcpToolRegistry = {
         permissionLevel: 'destructive',
         targetType: 'session',
         targetId: parsed.sessionId,
-        args: { sessionId: parsed.sessionId },
+        args: target,
         justification: parsed.justification,
         executor: context.executor,
       });
@@ -397,7 +402,7 @@ export const mcpToolRegistry = {
     outputSchema: mcpToolOutputSchemas.dockpilot_request_credential_revocation,
     handler: async (input, context) => {
       const parsed = mcpToolInputSchemas.dockpilot_request_credential_revocation.parse(input);
-      await getAiCredential({
+      const credential = await getAiCredential({
         organizationId: context.identity.organizationId,
         credentialId: parsed.credentialId,
         executor: context.executor,
@@ -410,7 +415,11 @@ export const mcpToolRegistry = {
         permissionLevel: 'destructive',
         targetType: 'ai_credential',
         targetId: parsed.credentialId,
-        args: { credentialId: parsed.credentialId },
+        args: {
+          credentialId: credential.id,
+          credentialName: credential.name,
+          permissionLevel: credential.permissionLevel,
+        },
         justification: parsed.justification,
         executor: context.executor,
       });
@@ -617,12 +626,11 @@ export const mcpToolRegistry = {
     outputSchema: mcpToolOutputSchemas.dockpilot_request_host_removal,
     handler: async (input, context) => {
       const parsed = mcpToolInputSchemas.dockpilot_request_host_removal.parse(input);
-      const exists = await hostExists({
+      const host = await getHost({
         organizationId: context.identity.organizationId,
         hostId: parsed.hostId,
         executor: context.executor,
       });
-      if (!exists) throw notFoundError('The host does not exist.');
       const approval = await createApproval({
         organizationId: context.identity.organizationId,
         requestedByCredentialId: context.identity.credentialId,
@@ -631,7 +639,7 @@ export const mcpToolRegistry = {
         permissionLevel: 'destructive',
         targetType: 'host',
         targetId: parsed.hostId,
-        args: { hostId: parsed.hostId },
+        args: hostTarget(host),
         justification: parsed.justification,
         executor: context.executor,
       });
@@ -669,7 +677,7 @@ export const mcpToolRegistry = {
         permissionLevel: 'destructive',
         targetType: 'container',
         targetId: container.containerId,
-        args: { containerId: container.containerId },
+        args: await containerTarget(context.executor, context.identity.organizationId, container),
         justification: parsed.justification,
         executor: context.executor,
       });
@@ -848,7 +856,7 @@ export const mcpToolRegistry = {
         permissionLevel: 'destructive',
         targetType: 'image',
         targetId: parsed.imageId,
-        args: { hostId: host.id, imageId: parsed.imageId },
+        args: await imageTarget(host, parsed.imageId),
         justification: parsed.justification,
         executor: context.executor,
       });

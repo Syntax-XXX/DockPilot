@@ -2,13 +2,21 @@ import { and, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { aiApprovals, aiCredentials, auditLogs } from '../db/schema.js';
 import { writeAuditEvent } from '../lib/audit.js';
-import { conflictError, internalError, notFoundError, validationError } from '../lib/errors.js';
+import {
+  conflictError,
+  internalError,
+  isAppError,
+  notFoundError,
+  validationError,
+  type AppError,
+} from '../lib/errors.js';
+import { translateDockerError } from '../lib/docker-errors.js';
 import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { revokeAiCredential } from './ai-credentials.js';
 import { revokeSession } from './sessions.js';
-import { removeHost } from './hosts.js';
-import { removeContainer } from './containers.js';
+import { getHost, removeHost } from './hosts.js';
+import { getContainer, removeContainer } from './containers.js';
 import { removeImageOnHost } from './docker-insights.js';
 import type { AiPermissionLevel, ApprovalStatus, ApprovalView } from '@dockpilot/shared';
 
@@ -212,7 +220,7 @@ export interface DecideApprovalInput {
 
 type DecisionOutcome =
   | { kind: 'expired' }
-  | { kind: 'failed'; cause: unknown }
+  | { kind: 'failed'; error: AppError }
   | { kind: 'decided'; approval: ApprovalView };
 
 export async function decideApproval(input: DecideApprovalInput): Promise<ApprovalView> {
@@ -246,13 +254,21 @@ export async function decideApproval(input: DecideApprovalInput): Promise<Approv
     }
 
     let agentIdentity: string | null = null;
+    let requesterWithdrawn = false;
     if (approval.requestedByCredentialId !== null) {
       const credentialRows = await transaction
-        .select({ agentIdentity: aiCredentials.agentIdentity })
+        .select({
+          agentIdentity: aiCredentials.agentIdentity,
+          revokedAt: aiCredentials.revokedAt,
+          disabledAt: aiCredentials.disabledAt,
+        })
         .from(aiCredentials)
         .where(eq(aiCredentials.id, approval.requestedByCredentialId))
         .limit(1);
-      agentIdentity = credentialRows[0]?.agentIdentity ?? null;
+      const credential = credentialRows[0];
+      agentIdentity = credential?.agentIdentity ?? null;
+      // Withdrawing a credential must also stop the work it asked for before that.
+      requesterWithdrawn = Boolean(credential?.revokedAt ?? credential?.disabledAt);
     }
 
     const now = new Date();
@@ -309,15 +325,29 @@ export async function decideApproval(input: DecideApprovalInput): Promise<Approv
       };
     }
 
+    if (requesterWithdrawn) {
+      throw conflictError(
+        'The AI credential that requested this action was revoked or disabled. Reject the request.',
+      );
+    }
+
     let execution: { action: string; resourceType: string; summary: Record<string, unknown> };
     try {
-      execution = await executeApprovedAction(transaction, {
-        organizationId: input.organizationId,
-        actionType: approval.actionType,
-        targetId: approval.targetId,
-        args: approval.arguments,
-      });
-    } catch (error) {
+      // The savepoint keeps the outer transaction usable when a statement fails, so the failure
+      // is recorded. Otherwise the request would return to `pending` after the engine acted.
+      execution = await transaction.transaction((savepoint) =>
+        executeApprovedAction(savepoint, {
+          organizationId: input.organizationId,
+          actionType: approval.actionType,
+          targetId: approval.targetId,
+          args: approval.arguments,
+        }),
+      );
+    } catch (cause) {
+      const translated = translateDockerError(cause);
+      const error = isAppError(translated)
+        ? translated
+        : internalError('The approved action could not be executed.', cause);
       await transaction
         .update(aiApprovals)
         .set({
@@ -340,10 +370,11 @@ export async function decideApproval(input: DecideApprovalInput): Promise<Approv
         targetType: approval.targetType,
         targetId: approval.targetId,
         approvalId: approval.id,
-        errorCategory: 'internal',
+        errorCategory: error.category,
+        resultSummary: { message: error.message },
         metadata: { actionType: approval.actionType },
       });
-      return { kind: 'failed', cause: error };
+      return { kind: 'failed', error };
     }
 
     const auditEventId = await writeAuditEvent(transaction, {
@@ -382,9 +413,7 @@ export async function decideApproval(input: DecideApprovalInput): Promise<Approv
   });
 
   if (outcome.kind === 'expired') throw conflictError('This approval request has expired.');
-  if (outcome.kind === 'failed') {
-    throw internalError('The approved action could not be executed.', outcome.cause);
-  }
+  if (outcome.kind === 'failed') throw outcome.error;
   return outcome.approval;
 }
 
@@ -423,6 +452,7 @@ async function executeApprovedAction(
       };
     }
     case 'host.remove': {
+      await requireApprovedEngine(transaction, input, input.targetId);
       await removeHost({
         organizationId: input.organizationId,
         hostId: input.targetId,
@@ -435,6 +465,12 @@ async function executeApprovedAction(
       };
     }
     case 'container.remove': {
+      const container = await getContainer({
+        organizationId: input.organizationId,
+        containerId: input.targetId,
+        executor: transaction,
+      });
+      await requireApprovedEngine(transaction, input, container.hostId);
       await removeContainer({
         organizationId: input.organizationId,
         containerId: input.targetId,
@@ -451,6 +487,7 @@ async function executeApprovedAction(
       if (hostId === null) {
         throw conflictError('The approval is missing the target host for image removal.');
       }
+      await requireApprovedEngine(transaction, input, hostId);
       await removeImageOnHost({
         organizationId: input.organizationId,
         hostId,
@@ -465,6 +502,19 @@ async function executeApprovedAction(
     }
     default:
       throw conflictError('This approval action type cannot be executed.');
+  }
+}
+
+/** The host may have been pointed at another engine after the administrator was asked. */
+async function requireApprovedEngine(
+  executor: DbExecutor,
+  input: { organizationId: string; args: Record<string, unknown> },
+  hostId: string,
+): Promise<void> {
+  if (typeof input.args.hostEndpoint !== 'string') return; // Requested before this was recorded.
+  const host = await getHost({ organizationId: input.organizationId, hostId, executor });
+  if (host.id !== input.args.hostId || host.endpoint !== input.args.hostEndpoint) {
+    throw conflictError('The host changed after this request was made. Request it again.');
   }
 }
 
