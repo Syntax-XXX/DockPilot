@@ -30,7 +30,10 @@ const runtimeEnvSchema = z.object({
       url.hash === ''
     );
   }, 'WEB_ORIGIN must be the canonical origin without a path, credentials, or query string'),
-  TRUSTED_PROXY: z.enum(['true', 'false']).default('false'),
+  TRUSTED_PROXY: z
+    .string()
+    .regex(/^(?:true|false|[1-9])$/u, 'TRUSTED_PROXY must be true, false, or 1 to 9 proxies')
+    .default('false'),
   MCP_ENABLED: z.enum(['true', 'false']).default('true'),
   MCP_TOKEN_SECRET: z
     .string()
@@ -60,6 +63,13 @@ export const mcpEnabled = env.MCP_ENABLED === 'true';
 export const mcpTokenSecret =
   env.MCP_TOKEN_SECRET ??
   createHmac('sha256', env.SESSION_SECRET).update('dockpilot/mcp-token-secret/v1').digest('hex');
+
+/**
+ * How many proxies in front of the API may name the client address. Trusting the whole
+ * X-Forwarded-For header would let every client choose the address that rate limits count.
+ */
+export const trustedProxyHops =
+  env.TRUSTED_PROXY === 'false' ? 0 : env.TRUSTED_PROXY === 'true' ? 1 : Number(env.TRUSTED_PROXY);
 
 export const secureCookies = env.NODE_ENV === 'production';
 export const sessionSecret = env.SESSION_SECRET;

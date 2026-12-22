@@ -19,7 +19,7 @@ import {
   type SafeUser,
 } from '@dockpilot/shared';
 import { db } from '../db/index.js';
-import { writeAuditEvent } from '../lib/audit.js';
+import { auditSource, writeAuditEvent } from '../lib/audit.js';
 import {
   createAiCredential,
   disableAiCredential,
@@ -90,7 +90,7 @@ export function administratorRoutes(app: FastifyInstance): void {
         action: 'ai_credential.created',
         resourceType: 'ai_credential',
         resourceId: result.credential.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: {
           name: result.credential.name,
           permissionLevel: result.credential.permissionLevel,
@@ -123,7 +123,7 @@ export function administratorRoutes(app: FastifyInstance): void {
         action: 'ai_credential.revoked',
         resourceType: 'ai_credential',
         resourceId: revoked.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: { name: revoked.name, permissionLevel: revoked.permissionLevel },
       });
       return revoked;
@@ -151,7 +151,7 @@ export function administratorRoutes(app: FastifyInstance): void {
         action: 'ai_credential.disabled',
         resourceType: 'ai_credential',
         resourceId: disabled.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: { name: disabled.name, permissionLevel: disabled.permissionLevel },
       });
       return disabled;
@@ -179,7 +179,7 @@ export function administratorRoutes(app: FastifyInstance): void {
         action: 'ai_credential.enabled',
         resourceType: 'ai_credential',
         resourceId: enabled.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: { name: enabled.name, permissionLevel: enabled.permissionLevel },
       });
       return enabled;
@@ -207,7 +207,7 @@ export function administratorRoutes(app: FastifyInstance): void {
         action: 'ai_credential.rotated',
         resourceType: 'ai_credential',
         resourceId: result.credential.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: {
           name: result.credential.name,
           permissionLevel: result.credential.permissionLevel,

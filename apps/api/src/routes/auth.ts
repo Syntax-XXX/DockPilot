@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { and, eq, gt, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lte, sql } from 'drizzle-orm';
 import {
   setupAccountSchema,
   loginSchema,
@@ -18,7 +18,7 @@ import {
   verifyPasswordOrBurnTime,
   verifyMutationRequest,
 } from '../lib/security.js';
-import { writeAuditEvent } from '../lib/audit.js';
+import { auditSource, writeAuditEvent } from '../lib/audit.js';
 import { isMcpRequestUrl } from '../mcp/paths.js';
 import { clearSessionCookie, readSessionCookie, setSessionCookie } from '../lib/cookie.js';
 import type { SafeUser } from '@dockpilot/shared';
@@ -96,7 +96,7 @@ export function authRoutes(app: FastifyInstance): void {
           resourceType: 'user',
           resourceId: createdUser.id,
           metadata: { email: input.email },
-          requestId: request.id,
+          ...auditSource(request),
         });
 
         return { organizationId: organization.id, createdUser };
@@ -146,6 +146,7 @@ export function authRoutes(app: FastifyInstance): void {
       );
 
       if (!matchedUser || matchedUser.disabledAt || !passwordValid) {
+        await auditFailedLogin(request, matchedUser, passwordValid);
         return reply
           .code(401)
           .send({ error: 'INVALID_CREDENTIALS', message: 'The email or password is incorrect.' });
@@ -155,6 +156,8 @@ export function authRoutes(app: FastifyInstance): void {
       const tokenHash = hashSessionToken(token);
       const expiresAt = new Date(Date.now() + sessionMaxAgeMs);
       await db.transaction(async (transaction) => {
+        // Nothing else removes sessions that ran out.
+        await transaction.delete(sessions).where(lte(sessions.expiresAt, new Date()));
         await transaction.insert(sessions).values({ tokenHash, userId: matchedUser.id, expiresAt });
         await writeAuditEvent(transaction, {
           organizationId: matchedUser.organizationId,
@@ -162,7 +165,7 @@ export function authRoutes(app: FastifyInstance): void {
           action: 'auth.login',
           resourceType: 'session',
           metadata: { email: matchedUser.email },
-          requestId: request.id,
+          ...auditSource(request),
         });
       });
 
@@ -195,7 +198,7 @@ export function authRoutes(app: FastifyInstance): void {
             actorUserId: authenticatedUser.id,
             action: 'auth.logout',
             resourceType: 'session',
-            requestId: request.id,
+            ...auditSource(request),
           });
         });
       }
@@ -214,6 +217,36 @@ export function authRoutes(app: FastifyInstance): void {
     return reply
       .header('Cache-Control', 'private, no-store')
       .send(sessionResponseSchema.parse({ user: request.dockpilotUser }));
+  });
+}
+
+/**
+ * Both cases write one event, so the response time does not tell known addresses apart. The
+ * typed address is not stored for unknown accounts: people type passwords into that field.
+ */
+async function auditFailedLogin(
+  request: FastifyRequest,
+  user: typeof users.$inferSelect | undefined,
+  passwordValid: boolean,
+): Promise<void> {
+  const [organization] = await db
+    .select({ id: organizations.id })
+    .from(organizations)
+    .orderBy(asc(organizations.createdAt))
+    .limit(1);
+  const organizationId = user?.organizationId ?? organization?.id;
+  if (organizationId === undefined) return;
+  await writeAuditEvent(db, {
+    organizationId,
+    action: 'auth.login_failed',
+    resourceType: 'user',
+    resourceId: user?.id ?? null,
+    outcome: 'denied',
+    errorCategory: 'authentication',
+    ...auditSource(request),
+    metadata: {
+      reason: !user ? 'unknown_account' : passwordValid ? 'account_disabled' : 'wrong_password',
+    },
   });
 }
 

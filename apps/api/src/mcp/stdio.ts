@@ -1,6 +1,11 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { closeDatabase } from '../db/index.js';
-import { authenticateAiToken, markAiCredentialUsed } from '../services/ai-credentials.js';
+import { serializeError } from '../lib/log.js';
+import {
+  authenticateAiToken,
+  authenticateAiTokenResult,
+  markAiCredentialUsed,
+} from '../services/ai-credentials.js';
 import { buildLocalSession } from './session.js';
 import { createMcpServer } from './server.js';
 
@@ -16,7 +21,21 @@ if (token === undefined || token.length === 0) {
 try {
   const identity = await authenticateAiToken(token);
   await markAiCredentialUsed(identity.credentialId);
-  const server = createMcpServer(buildLocalSession(identity, 'dockpilot-mcp-stdio'));
+  const server = createMcpServer(
+    buildLocalSession(identity, 'dockpilot-mcp-stdio', {
+      reauthenticate: async () => {
+        const result = await authenticateAiTokenResult(token);
+        if (result.outcome === 'authenticated') {
+          await markAiCredentialUsed(result.identity.credentialId);
+        }
+        return result;
+      },
+      // stdout belongs to the protocol.
+      reportError: (error) => {
+        process.stderr.write(`${JSON.stringify(serializeError(error))}\n`);
+      },
+    }),
+  );
   await server.connect(new StdioServerTransport());
   process.stderr.write(
     `DockPilot MCP stdio server ready for credential ${identity.credentialName}.\n`,

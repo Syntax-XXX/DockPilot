@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
+import type { AiTokenAuthenticationResult } from '../services/ai-credentials.js';
 import type { McpIdentity, McpRequestContext } from '../lib/identity.js';
 
 export interface McpSession {
   identity: McpIdentity;
   request: McpRequestContext;
+  /** Set for sessions that outlive a single request; checked again before every tool call. */
+  reauthenticate?: () => Promise<AiTokenAuthenticationResult>;
+  /** Writes an internal failure to the server log. The client only gets a generic message. */
+  reportError?: (error: unknown) => void;
 }
 
 const correlationIdPattern = /^[A-Za-z0-9_-]{8,64}$/u;
@@ -31,8 +36,13 @@ export function buildRequestContext(request: FastifyRequest): McpRequestContext 
   };
 }
 
-export function buildLocalSession(identity: McpIdentity, clientLabel: string): McpSession {
+export function buildLocalSession(
+  identity: McpIdentity,
+  clientLabel: string,
+  hooks: Pick<McpSession, 'reauthenticate' | 'reportError'> = {},
+): McpSession {
   return {
+    ...hooks,
     identity,
     request: {
       correlationId: resolveCorrelationId(undefined),

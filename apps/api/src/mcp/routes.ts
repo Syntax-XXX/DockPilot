@@ -36,16 +36,29 @@ async function handleMcpRequest(request: FastifyRequest, reply: FastifyReply): P
   let session: McpSession;
   try {
     const identity = await authenticateAiRequest(request, requestContext);
-    session = { identity, request: requestContext };
+    session = {
+      identity,
+      request: requestContext,
+      reportError: (error) => {
+        request.log.error(
+          { err: error, correlationId: requestContext.correlationId },
+          'MCP tool call failed',
+        );
+      },
+    };
   } catch (error) {
     const appError = asAppError(error);
     if (appError.category === 'authentication') {
       mcpAuthenticationRateLimiter.check(request.ip, 'authentication');
     }
-    request.log.warn(
-      { correlationId, errorCategory: appError.category },
-      'MCP authentication rejected',
-    );
+    if (appError.category === 'internal') {
+      request.log.error({ err: error, correlationId }, 'MCP authentication could not be checked');
+    } else {
+      request.log.warn(
+        { correlationId, errorCategory: appError.category },
+        'MCP authentication rejected',
+      );
+    }
     await reply
       .code(appError.httpStatus)
       .header('WWW-Authenticate', 'Bearer')
@@ -57,6 +70,17 @@ async function handleMcpRequest(request: FastifyRequest, reply: FastifyReply): P
           appError.message,
         ),
       );
+    return;
+  }
+
+  if (request.method === 'GET') {
+    // The transport would keep an event stream open that this stateless server never writes to,
+    // even after the credential is revoked. MCP clients expect 405 from servers without one.
+    await reply
+      .code(405)
+      .header('Allow', 'POST, DELETE')
+      .header('X-Correlation-Id', correlationId)
+      .send(jsonRpcError(null, -32000, 'This server does not offer an event stream.'));
     return;
   }
 

@@ -70,6 +70,10 @@ export interface McpToolDefinition {
   destructive: boolean;
   readOnly: boolean;
   mutates: boolean;
+  /** False when the change happens in the Docker engine, where a rollback cannot undo it. */
+  transactional?: boolean;
+  /** Replaces the default audit summary for output that must not be stored. */
+  summarize?: (output: Record<string, unknown>) => Record<string, unknown>;
   resourceType: string;
   inputSchema: z.ZodType;
   outputSchema: z.ZodType;
@@ -81,6 +85,8 @@ interface ToolSpec {
   title: string;
   description: string;
   mutates: boolean;
+  transactional?: boolean;
+  summarize?: McpToolDefinition['summarize'];
   resourceType: string;
   outputSchema: z.ZodType;
   handler: (input: unknown, context: ToolContext) => Promise<Record<string, unknown>>;
@@ -500,6 +506,11 @@ export const mcpToolRegistry = {
       'Returns the most recent log lines for a container. The Docker socket allowlist is enforced and output is bounded.',
     mutates: false,
     resourceType: 'container',
+    // Container output can contain secrets, so only its size is recorded.
+    summarize: (output) => {
+      const { log } = mcpToolOutputSchemas.dockpilot_get_container_logs.parse(output);
+      return { characters: log.log.length, tail: log.tail };
+    },
     outputSchema: mcpToolOutputSchemas.dockpilot_get_container_logs,
     handler: async (input, context) => {
       const parsed = mcpToolInputSchemas.dockpilot_get_container_logs.parse(input);
@@ -597,6 +608,7 @@ export const mcpToolRegistry = {
     description:
       'Starts, stops or restarts a container on its registered Docker host. The action is executed against the host and audited.',
     mutates: true,
+    transactional: false,
     resourceType: 'container',
     outputSchema: mcpToolOutputSchemas.dockpilot_set_container_state,
     handler: async (input, context) => {

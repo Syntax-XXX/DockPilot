@@ -7,6 +7,7 @@ import { translateDockerError } from '../lib/docker-errors.js';
 import { hasPermission } from '../lib/identity.js';
 import { mcpRateLimiter } from '../lib/rate-limit.js';
 import { mcpToolRegistry, type McpToolDefinition } from './registry.js';
+import { authenticationError } from './auth.js';
 import { errorResult, successResult } from './results.js';
 import type { McpSession } from './session.js';
 
@@ -18,11 +19,31 @@ interface AuditScope {
 }
 
 export async function executeToolCall(
-  session: McpSession,
+  openSession: McpSession,
   toolName: unknown,
   rawArguments: unknown,
 ): Promise<CallToolResult> {
   const startedAt = Date.now();
+  let session = openSession;
+  if (openSession.reauthenticate !== undefined) {
+    // A stdio session stays open for hours. A credential that was revoked, disabled, rotated or
+    // has expired in the meantime must stop working with the next call.
+    const result = await openSession.reauthenticate();
+    if (result.outcome !== 'authenticated') {
+      await writeAuditEvent(db, {
+        ...sessionScope(openSession),
+        action: 'mcp.authentication_denied',
+        resourceType: 'ai_credential',
+        resourceId: openSession.identity.credentialId,
+        outcome: 'denied',
+        errorCategory: 'authentication',
+        durationMs: elapsedMs(startedAt),
+        metadata: { reason: result.outcome === 'denied' ? result.reason : 'unknown_token' },
+      });
+      return errorResult(authenticationError(result));
+    }
+    session = { ...openSession, identity: result.identity };
+  }
   const parsedName = mcpToolNameSchema.safeParse(toolName);
 
   if (!parsedName.success) {
@@ -102,6 +123,7 @@ async function runTool(
     return successResult(output);
   } catch (error) {
     const appError = asAppError(translateDockerError(error));
+    if (appError.category === 'internal') session.reportError?.(error);
     await writeAuditEvent(db, {
       ...sessionScope(session),
       ...scope,
@@ -127,7 +149,7 @@ async function invoke(
     request: session.request,
   };
 
-  if (!definition.mutates) {
+  if (!definition.mutates || definition.transactional === false) {
     const value = await definition.handler(input, { ...toolContext, executor: db });
     definition.outputSchema.parse(value);
     await writeAuditEvent(db, {
@@ -137,7 +159,7 @@ async function invoke(
       outcome: 'success',
       durationMs: elapsedMs(startedAt),
       inputSummary: summarizeInput(input),
-      resultSummary: summarizeOutput(value),
+      resultSummary: (definition.summarize ?? summarizeOutput)(value),
     });
     return value;
   }
@@ -152,7 +174,7 @@ async function invoke(
       outcome: 'success',
       durationMs: elapsedMs(startedAt),
       inputSummary: summarizeInput(input),
-      resultSummary: summarizeOutput(value),
+      resultSummary: (definition.summarize ?? summarizeOutput)(value),
     });
     return value;
   });

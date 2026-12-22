@@ -22,7 +22,7 @@ import {
   type SafeUser,
 } from '@dockpilot/shared';
 import { db } from '../db/index.js';
-import { writeAuditEvent } from '../lib/audit.js';
+import { auditSource, writeAuditEvent } from '../lib/audit.js';
 import { hasDockerCapability, type DockerCapability } from '../lib/docker-authz.js';
 import { translateDockerError } from '../lib/docker-errors.js';
 import {
@@ -119,7 +119,7 @@ export function dockerRoutes(app: FastifyInstance): void {
           action: 'host.created',
           resourceType: 'host',
           resourceId: result.host.id,
-          requestId: request.id,
+          ...auditSource(request),
           metadata: { name: result.host.name, endpoint: result.host.endpoint },
         });
         return result;
@@ -161,7 +161,7 @@ export function dockerRoutes(app: FastifyInstance): void {
           action: 'host.updated',
           resourceType: 'host',
           resourceId: host.id,
-          requestId: request.id,
+          ...auditSource(request),
           metadata: { name: host.name, endpoint: host.endpoint },
         });
         return host;
@@ -191,7 +191,7 @@ export function dockerRoutes(app: FastifyInstance): void {
           action: 'host.refreshed',
           resourceType: 'host',
           resourceId: refreshed.id,
-          requestId: request.id,
+          ...auditSource(request),
           metadata: { name: refreshed.name, status: refreshed.status },
         });
         return refreshed;
@@ -220,7 +220,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         action: 'host.disabled',
         resourceType: 'host',
         resourceId: disabled.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: { name: disabled.name },
       });
       return disabled;
@@ -246,7 +246,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         action: 'host.enabled',
         resourceType: 'host',
         resourceId: enabled.id,
-        requestId: request.id,
+        ...auditSource(request),
         metadata: { name: enabled.name },
       });
       return enabled;
@@ -273,7 +273,7 @@ export function dockerRoutes(app: FastifyInstance): void {
           action: 'host.synced',
           resourceType: 'host',
           resourceId: params.data.id,
-          requestId: request.id,
+          ...auditSource(request),
           resultSummary: { synced: synced.synced },
         });
         return synced;
@@ -318,7 +318,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         action: 'host.removal_requested',
         resourceType: 'host',
         resourceId: host.id,
-        requestId: request.id,
+        ...auditSource(request),
         approvalId: created.id,
         targetType: 'host',
         targetId: host.id,
@@ -403,24 +403,23 @@ export function dockerRoutes(app: FastifyInstance): void {
       }
 
       try {
-        const container = await db.transaction(async (transaction) => {
-          const updated = await runContainerAction(action, {
-            organizationId: user.organizationId,
-            containerId: params.data.containerId,
-            executor: transaction,
-          });
-          await writeAuditEvent(transaction, {
-            organizationId: user.organizationId,
-            actorUserId: user.id,
-            action: containerActionNames[action],
-            resourceType: 'container',
-            resourceId: updated.id,
-            requestId: request.id,
-            targetType: 'container',
-            targetId: updated.containerId,
-            metadata: { name: updated.name, image: updated.image },
-          });
-          return updated;
+        // Not in a transaction: rolling back cannot undo what the engine did, and a container that
+        // takes long to stop would hold a database connection for the whole time.
+        const container = await runContainerAction(action, {
+          organizationId: user.organizationId,
+          containerId: params.data.containerId,
+          executor: db,
+        });
+        await writeAuditEvent(db, {
+          organizationId: user.organizationId,
+          actorUserId: user.id,
+          action: containerActionNames[action],
+          resourceType: 'container',
+          resourceId: container.id,
+          ...auditSource(request),
+          targetType: 'container',
+          targetId: container.containerId,
+          metadata: { name: container.name, image: container.image },
         });
         return await reply.send(containerActionResponseSchema.parse({ container }));
       } catch (error) {
@@ -463,7 +462,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         action: 'container.removal_requested',
         resourceType: 'container',
         resourceId: container.id,
-        requestId: request.id,
+        ...auditSource(request),
         approvalId: created.id,
         targetType: 'container',
         targetId: container.containerId,
@@ -499,7 +498,7 @@ export function dockerRoutes(app: FastifyInstance): void {
           action: 'host.diagnosed',
           resourceType: 'host',
           resourceId: result.hostId,
-          requestId: request.id,
+          ...auditSource(request),
           resultSummary: { overall: result.overall, checks: result.checks.length },
         });
         return result;
@@ -565,7 +564,7 @@ export function dockerRoutes(app: FastifyInstance): void {
         action: 'image.removal_requested',
         resourceType: 'image',
         resourceId: body.data.imageId,
-        requestId: request.id,
+        ...auditSource(request),
         approvalId: created.id,
         targetType: 'image',
         targetId: body.data.imageId,

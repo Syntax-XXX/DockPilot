@@ -6,9 +6,11 @@ import { authRoutes, installSessionAuthentication } from './routes/auth.js';
 import { administratorRoutes } from './routes/admin.js';
 import { dockerRoutes } from './routes/docker.js';
 import { registerMcpRoutes } from './mcp/routes.js';
+import { auditFailedMutations } from './routes/failed-mutations.js';
 import { isMcpRequestUrl } from './mcp/paths.js';
 import { isAppError } from './lib/errors.js';
-import { env, sessionMaxAgeSeconds } from './lib/security.js';
+import { serializeError } from './lib/log.js';
+import { env, sessionMaxAgeSeconds, trustedProxyHops } from './lib/security.js';
 
 export async function buildApp() {
   const app = Fastify({
@@ -27,12 +29,14 @@ export async function buildApp() {
         ],
         censor: '[REDACTED]',
       },
+      serializers: { err: (error: unknown) => serializeError(error) },
     },
     logController: new LogController({ disableRequestLogging: true }),
     bodyLimit: 64 * 1024,
-    trustProxy: env.TRUSTED_PROXY === 'true',
+    trustProxy: (_address, hop) => hop < trustedProxyHops,
     requestTimeout: 15_000,
-    forceCloseConnections: true,
+    // Requests in progress may finish on shutdown, so an engine action still gets its audit event.
+    forceCloseConnections: 'idle',
     genReqId(rawRequest) {
       const incoming = rawRequest.headers['x-request-id'];
       return typeof incoming === 'string' && /^[a-zA-Z0-9_-]{8,80}$/u.test(incoming)
@@ -54,7 +58,8 @@ export async function buildApp() {
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     hsts:
       env.NODE_ENV === 'production'
-        ? { maxAge: 31_536_000, includeSubDomains: true, preload: true }
+        ? // Only this host. Other names below it are not DockPilot's to decide about.
+          { maxAge: 31_536_000, includeSubDomains: false }
         : false,
   });
 
@@ -131,6 +136,12 @@ export async function buildApp() {
       }
       return reply.code(error.httpStatus).send({ error: error.code, message: error.message });
     }
+    if (isUnstorableTextError(error)) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: 'The request contains characters that cannot be stored.',
+      });
+    }
     if (statusCode === 413) {
       return reply.code(413).send({
         error: 'PAYLOAD_TOO_LARGE',
@@ -170,13 +181,27 @@ export async function buildApp() {
 
   await app.register(authRoutes, { prefix: '/api/v1/auth' });
 
-  await app.register(administratorRoutes, { prefix: '/api/v1/admin' });
-
-  await app.register(dockerRoutes, { prefix: '/api/v1/admin' });
+  await app.register(
+    (admin) => {
+      auditFailedMutations(admin);
+      administratorRoutes(admin);
+      dockerRoutes(admin);
+    },
+    { prefix: '/api/v1/admin' },
+  );
 
   await app.register(registerMcpRoutes, { prefix: '/api/v1' });
 
   return app;
+}
+
+/** PostgreSQL cannot store NUL characters in text (22021) or JSON (22P05). */
+function isUnstorableTextError(error: unknown): boolean {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    const { code } = cause as { code?: unknown };
+    if (code === '22021' || code === '22P05') return true;
+  }
+  return false;
 }
 
 function cryptoRandomRequestId(): string {

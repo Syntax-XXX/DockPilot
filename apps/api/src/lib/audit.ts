@@ -1,3 +1,4 @@
+import type { FastifyRequest } from 'fastify';
 import type { DbExecutor } from '../db/index.js';
 import { auditLogs } from '../db/schema.js';
 import { redactRecord, redactText } from './redact.js';
@@ -25,6 +26,17 @@ export interface AuditEvent {
   resultSummary?: Record<string, unknown> | null;
   metadata?: Record<string, unknown> | null;
   requestId?: string | null;
+}
+
+/** Where a browser request came from, for every audit event an administrator causes. */
+export function auditSource(
+  request: FastifyRequest,
+): Pick<AuditEvent, 'requestId' | 'sourceIp' | 'userAgent'> {
+  return {
+    requestId: request.id,
+    sourceIp: request.ip.slice(0, 64),
+    userAgent: request.headers['user-agent']?.slice(0, 255) ?? null,
+  };
 }
 
 export async function writeAuditEvent(executor: DbExecutor, event: AuditEvent): Promise<string> {

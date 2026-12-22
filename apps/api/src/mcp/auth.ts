@@ -52,7 +52,7 @@ export async function authenticateAiRequest(
   throw authenticationError(result);
 }
 
-function authenticationError(result: AiTokenAuthenticationResult): AppError {
+export function authenticationError(result: AiTokenAuthenticationResult): AppError {
   if (result.outcome === 'unknown') return authErrors.invalidCredential();
   if (result.outcome === 'denied') {
     if (result.reason === 'revoked') return authErrors.revokedCredential();
