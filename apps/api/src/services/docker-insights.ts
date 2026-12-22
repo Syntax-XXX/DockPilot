@@ -316,6 +316,13 @@ export async function listImages(
   });
   const endpoint = parseDockerEndpoint(host.endpoint);
   const raw = await dockerListImages(endpoint, true);
+  // Engines before version 29 answer -1 instead of counting. Zero would suggest an unused image.
+  if (raw.some((image) => (image.Containers ?? -1) < 0)) {
+    const containers = await dockerListContainers(endpoint, true);
+    for (const image of raw) {
+      image.Containers = containers.filter((container) => container.ImageID === image.Id).length;
+    }
+  }
   const views = raw
     .map(toImageView)
     .filter((image) => (input.danglingOnly === true ? image.dangling : true))
@@ -452,6 +459,21 @@ export async function listNetworks(
   });
   const endpoint = parseDockerEndpoint(host.endpoint);
   const raw = await dockerListNetworks(endpoint);
+  // The list endpoint leaves the attached containers out, so they are counted from their side.
+  if (raw.some((network) => network.Containers === undefined)) {
+    const containers = await dockerListContainers(endpoint, true);
+    for (const network of raw) {
+      network.Containers ??= Object.fromEntries(
+        containers
+          .filter((container) =>
+            Object.values(container.NetworkSettings?.Networks ?? {}).some(
+              (attachment) => attachment?.NetworkID === network.Id,
+            ),
+          )
+          .map((container) => [container.Id, {}]),
+      );
+    }
+  }
   const views = raw.map(toNetworkView).sort((a, b) => a.name.localeCompare(b.name));
 
   const slice = views.slice(startIndex, startIndex + input.limit);

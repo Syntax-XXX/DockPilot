@@ -164,6 +164,7 @@ export async function startDockerFixture(
               Ports: [],
               Labels: {},
               HostConfig: { AutoRestart: false },
+              NetworkSettings: { Networks: { bridge: { NetworkID: 'e'.repeat(64) } } },
             })),
           ),
         );
@@ -247,12 +248,17 @@ export async function startDockerFixture(
               Internal: network.internal ?? false,
               Attachable: network.attachable ?? false,
               Created: '2026-01-01T00:00:00Z',
-              Containers: Object.fromEntries(
-                Array.from({ length: network.containerCount ?? 0 }, (_, index) => [
-                  `container-${String(index)}`,
-                  {},
-                ]),
-              ),
+              // Real engines only include this when a single network is inspected.
+              ...(network.containerCount === undefined
+                ? {}
+                : {
+                    Containers: Object.fromEntries(
+                      Array.from({ length: network.containerCount }, (_, index) => [
+                        `container-${String(index)}`,
+                        {},
+                      ]),
+                    ),
+                  }),
               Labels: {},
             })),
           ),

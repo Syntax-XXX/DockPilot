@@ -36,6 +36,7 @@ export interface ContainerSummary {
   Ports: unknown[];
   Labels: Record<string, string>;
   HostConfig: { AutoRestart: boolean };
+  NetworkSettings?: { Networks?: Record<string, { NetworkID?: string } | null> | null };
 }
 
 export interface ContainerInspect {
@@ -643,6 +644,7 @@ export async function stopContainer(
     undefined,
     timeoutSec * 1000 + DOCKER_REQUEST_TIMEOUT_MS,
   );
+  if (status === 304) throw new DockerApiError(status, 'The container is already stopped.');
   if (status !== 204) {
     throw new DockerApiError(status, `Failed to stop container: ${String(status)}.`);
   }

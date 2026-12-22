@@ -866,6 +866,30 @@ describe('Docker insights surface', () => {
     expect(networkList.networks[0]?.containerCount).toBe(2);
   }, 30_000);
 
+  it('counts containers itself where the engine does not report them', async () => {
+    fixture.images[0] = {
+      id: `sha256:${'b'.repeat(64)}`,
+      repoTags: ['nginx:alpine'],
+      size: 1,
+      containers: -1,
+    };
+    fixture.networks[0] = {
+      id: 'e'.repeat(64),
+      name: 'bridge',
+      driver: 'bridge',
+      scope: 'local',
+    };
+    const hostId = await registerHost(ownerCookie);
+    const images = await adminGet(`/hosts/${hostId}/images`, ownerCookie);
+    expect(images.json<{ images: { containerCount: number }[] }>().images[0]).toMatchObject({
+      containerCount: 1,
+    });
+    const networks = await adminGet(`/hosts/${hostId}/networks`, ownerCookie);
+    expect(networks.json<{ networks: { containerCount: number }[] }>().networks[0]).toMatchObject({
+      containerCount: 1,
+    });
+  }, 30_000);
+
   it('keeps volume and network listings organization-scoped', async () => {
     const missing = 'b7ba6c0e-e4d6-4b2c-88ee-8a7384f43128';
     const volumes = await adminGet(`/hosts/${missing}/volumes`, ownerCookie);
