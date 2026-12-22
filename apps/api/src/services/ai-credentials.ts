@@ -2,7 +2,7 @@ import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { aiCredentials } from '../db/schema.js';
 import { createAiToken, hashAiToken, isAiTokenShape } from '../lib/ai-token.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { authErrors, conflictError, notFoundError, validationError } from '../lib/errors.js';
 import type { McpIdentity } from '../lib/identity.js';
@@ -118,7 +118,7 @@ export async function listAiCredentials(
   if (input.cursor && !cursor) throw validationError('The pagination cursor is not valid.');
 
   const rows = await executor
-    .select(credentialColumns)
+    .select({ ...credentialColumns, cursorKey: keysetTimestamp(aiCredentials.createdAt) })
     .from(aiCredentials)
     .where(
       and(
@@ -135,7 +135,7 @@ export async function listAiCredentials(
 
   return {
     credentials: page.map(toView),
-    nextCursor: overflow && last ? encodeCursor([last.createdAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }
 
@@ -260,6 +260,7 @@ export async function enableAiCredential(
   const row = updated[0];
   if (row) return toView(row);
 
+  await getAiCredential({ ...input, executor });
   throw conflictError('This AI credential cannot be enabled.');
 }
 
@@ -291,7 +292,10 @@ export async function rotateAiCredential(
     .returning(credentialColumns);
 
   const row = updated[0];
-  if (!row) throw new Error('AI credential rotation failed.');
+  if (!row) {
+    await getAiCredential({ ...input, executor });
+    throw conflictError('A revoked AI credential cannot be rotated.');
+  }
 
   return { credential: toView(row), token: generated.token };
 }

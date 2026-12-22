@@ -382,6 +382,52 @@ describe('AI credential management', () => {
     for (const row of stored) expect(row.text).not.toContain(payload.token);
   }, 30_000);
 
+  it('records MCP use and reports rotation of an unknown or revoked credential', async () => {
+    const credential = await createCredential(app, ownerCookie, {
+      name: 'used',
+      permissionLevel: 'read',
+    });
+    await mcpPost(
+      endpoint,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+      { authorization: `Bearer ${credential.token}` },
+    );
+    const [used] = await client<{ last_used_at: Date | null }[]>`
+      SELECT last_used_at FROM ai_credentials WHERE id = ${credential.id}`;
+    expect(used?.last_used_at).not.toBeNull();
+
+    await adminPost(`/ai-credentials/${credential.id}/revoke`, ownerCookie, {});
+    const revoked = await adminPost(`/ai-credentials/${credential.id}/rotate`, ownerCookie, {});
+    expect(revoked.statusCode).toBe(409);
+    const unknown = await adminPost(
+      '/ai-credentials/00000000-0000-4000-8000-000000000000/rotate',
+      ownerCookie,
+      {},
+    );
+    expect(unknown.statusCode).toBe(404);
+  }, 30_000);
+
+  it('does not skip audit events that share a timestamp at a page boundary', async () => {
+    await client`
+      INSERT INTO audit_logs (organization_id, action, resource_type, occurred_at)
+      SELECT id, 'test.batch', 'test', '2026-01-01T00:00:00.123456Z'::timestamptz
+      FROM organizations, generate_series(1, 5)`;
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const query: string = cursor === null ? '' : `&cursor=${cursor}`;
+      const response = await adminGet(
+        `/audit-events?action=test.batch&limit=2${query}`,
+        ownerCookie,
+      );
+      expect(response.statusCode).toBe(200);
+      const page = response.json<{ events: { id: string }[]; nextCursor: string | null }>();
+      for (const event of page.events) seen.add(event.id);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(seen.size).toBe(5);
+  }, 30_000);
+
   it('audits administrator credential mutations as human actions and never stores the token', async () => {
     const credential = await createCredential(app, ownerCookie, {
       name: 'audited-credential',

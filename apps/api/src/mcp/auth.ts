@@ -4,6 +4,7 @@ import { writeAuditEvent } from '../lib/audit.js';
 import { authErrors, type AppError } from '../lib/errors.js';
 import {
   authenticateAiTokenResult,
+  markAiCredentialUsed,
   type AiTokenAuthenticationResult,
 } from '../services/ai-credentials.js';
 import type { McpIdentity, McpRequestContext } from '../lib/identity.js';
@@ -25,7 +26,10 @@ export async function authenticateAiRequest(
   if (token === null) throw authErrors.missingCredential();
 
   const result = await authenticateAiTokenResult(token);
-  if (result.outcome === 'authenticated') return result.identity;
+  if (result.outcome === 'authenticated') {
+    await markAiCredentialUsed(result.identity.credentialId);
+    return result.identity;
+  }
 
   if (result.outcome === 'denied') {
     await writeAuditEvent(db, {
