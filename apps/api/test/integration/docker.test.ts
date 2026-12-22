@@ -246,6 +246,90 @@ describe('host and container REST surface', () => {
     expect((await adminSend('POST', `/hosts/${hostId}/sync`, ownerCookie)).statusCode).toBe(200);
   }, 30_000);
 
+  it('does not hand out a disabled engine through an update or a second registration', async () => {
+    const hostId = await registerHost(ownerCookie);
+    await adminSend('POST', `/hosts/${hostId}/disable`, ownerCookie);
+
+    const updated = await adminSend('PATCH', `/hosts/${hostId}`, ownerCookie, {
+      endpoint: fixture.endpoint,
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json<{ host: { status: string } }>().host.status).toBe('disabled');
+
+    const credential = await createCredential(app, ownerCookie, {
+      name: 'second-registration',
+      permissionLevel: 'write',
+    });
+    const outcome = await callTool(await connect(credential.token), 'dockpilot_create_host', {
+      name: 'same-engine',
+      endpoint: fixture.endpoint.replace('unix:///', 'unix:///./'),
+    });
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('conflict');
+    expect(await client`SELECT id FROM hosts`).toHaveLength(1);
+  }, 30_000);
+
+  it('reports an unreachable engine and a duplicate host name without an internal error', async () => {
+    await registerHost(ownerCookie);
+    const duplicate = await adminSend('POST', '/hosts', ownerCookie, {
+      name: 'fixture-host',
+      endpoint: fixture.endpoint,
+    });
+    expect(duplicate.statusCode).toBe(409);
+
+    await fixture.stop();
+    const unreachable = await adminSend('POST', '/hosts', ownerCookie, {
+      name: 'offline-host',
+      endpoint: fixture.endpoint,
+    });
+    expect(unreachable.statusCode).toBe(503);
+  }, 30_000);
+
+  it('derives the short container id from the container id', async () => {
+    const hostId = await registerHost(ownerCookie);
+    await syncHost(ownerCookie, hostId);
+    const response = await adminGet(`/containers/${containerId}`, ownerCookie);
+    expect(response.json<{ container: { shortId: string } }>().container.shortId).toBe(
+      containerId.slice(0, 12),
+    );
+  }, 30_000);
+
+  it('follows the cursor of volume and image listings beyond the first page', async () => {
+    await fixture.stop();
+    fixture = await startDockerFixture([], {
+      volumes: Array.from({ length: 30 }, (_, index) => ({
+        name: `volume-${String(index).padStart(2, '0')}`,
+        driver: 'local',
+        mountpoint: '/data',
+        scope: 'local',
+      })),
+    });
+    const hostId = await registerHost(ownerCookie);
+    interface VolumePage {
+      volumes: { name: string }[];
+      nextCursor: string | null;
+    }
+    const first = (await adminGet(`/hosts/${hostId}/volumes`, ownerCookie)).json<VolumePage>();
+    expect(first.volumes).toHaveLength(25);
+    const second = await adminGet(
+      `/hosts/${hostId}/volumes?cursor=${first.nextCursor ?? ''}`,
+      ownerCookie,
+    );
+    expect(second.statusCode).toBe(200);
+    expect(second.json<VolumePage>().volumes.map((volume) => volume.name)).toEqual([
+      'volume-25',
+      'volume-26',
+      'volume-27',
+      'volume-28',
+      'volume-29',
+    ]);
+    // A volume cursor means nothing to the image listing.
+    expect(
+      (await adminGet(`/hosts/${hostId}/images?cursor=${first.nextCursor ?? ''}`, ownerCookie))
+        .statusCode,
+    ).toBe(400);
+  }, 30_000);
+
   it('refreshes the stored state of already-known containers on a later sync', async () => {
     const hostId = await registerHost(ownerCookie);
     await syncHost(ownerCookie, hostId);

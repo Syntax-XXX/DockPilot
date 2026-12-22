@@ -3,6 +3,7 @@ import { mcpToolNameSchema } from '@dockpilot/shared';
 import { db } from '../db/index.js';
 import { writeAuditEvent } from '../lib/audit.js';
 import { asAppError, authzErrors, rateLimitedError, validationError } from '../lib/errors.js';
+import { translateDockerError } from '../lib/docker-errors.js';
 import { hasPermission } from '../lib/identity.js';
 import { mcpRateLimiter } from '../lib/rate-limit.js';
 import { mcpToolRegistry, type McpToolDefinition } from './registry.js';
@@ -100,7 +101,7 @@ async function runTool(
     const output = await invoke(session, definition, input, scope, startedAt);
     return successResult(output);
   } catch (error) {
-    const appError = asAppError(error);
+    const appError = asAppError(translateDockerError(error));
     await writeAuditEvent(db, {
       ...sessionScope(session),
       ...scope,

@@ -238,6 +238,29 @@ export function parseDockerEndpoint(input: string): DockerEndpoint {
   return { kind: 'unix', socketPath };
 }
 
+function connectionError(error: Error): DockerConnectionError {
+  const code = (error as NodeJS.ErrnoException).code;
+  return new DockerConnectionError(
+    `The Docker engine could not be reached${code ? ` (${code})` : ''}.`,
+    error,
+  );
+}
+
+function realSocketPath(socketPath: string): string {
+  try {
+    return fs.realpathSync(socketPath);
+  } catch {
+    return socketPath;
+  }
+}
+
+/** Compares resolved paths, because /var/run is usually a symlink to /run. */
+export function isSameDockerSocket(endpoint: DockerEndpoint, storedEndpoint: string): boolean {
+  const stored = DOCKER_ENDPOINT_PATTERN.exec(storedEndpoint.trim())?.[1];
+  if (stored === undefined) return false;
+  return realSocketPath(path.resolve(stored)) === realSocketPath(endpoint.socketPath);
+}
+
 async function dockerRequest(
   endpoint: DockerEndpoint,
   method: string,
@@ -349,12 +372,12 @@ async function dockerRequest(
       });
 
       res.on('error', (err) => {
-        settleReject(err);
+        settleReject(connectionError(err));
       });
     });
 
     req.on('error', (err) => {
-      settleReject(err);
+      settleReject(connectionError(err));
     });
 
     if (body !== undefined) {

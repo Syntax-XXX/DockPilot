@@ -566,7 +566,7 @@ export const mcpToolRegistry = {
         organizationId: context.identity.organizationId,
         hostId: parsed.hostId,
         name: parsed.name,
-        description: parsed.description ?? undefined,
+        description: parsed.description,
         executor: context.executor,
       });
       return {

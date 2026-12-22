@@ -1,13 +1,15 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { hosts as hostsTable, containers as containersTable } from '../db/schema.js';
 import {
   dockerVersion,
+  isSameDockerSocket,
   parseDockerEndpoint,
   verifyDockerSocket,
   listContainers,
+  type DockerEndpoint,
 } from '../lib/docker.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { conflictError, internalError, notFoundError, validationError } from '../lib/errors.js';
 import type { HostView, CreateHostInput, HostStatus, ContainerView } from '@dockpilot/shared';
@@ -90,9 +92,46 @@ export interface CreateHostServiceInput extends CreateHostInput {
   executor?: DbExecutor;
 }
 
+/**
+ * Registering a second host for the same socket would hand out exactly the engine access an
+ * administrator suspended by disabling the first one.
+ */
+async function refuseDisabledEngine(
+  executor: DbExecutor,
+  organizationId: string,
+  endpoint: DockerEndpoint,
+  exceptHostId?: string,
+): Promise<void> {
+  const disabled = await executor
+    .select({ id: hostsTable.id, name: hostsTable.name, endpoint: hostsTable.endpoint })
+    .from(hostsTable)
+    .where(and(eq(hostsTable.organizationId, organizationId), eq(hostsTable.status, 'disabled')));
+  const match = disabled.find(
+    (host) => host.id !== exceptHostId && isSameDockerSocket(endpoint, host.endpoint),
+  );
+  if (match) {
+    throw conflictError(`This Docker endpoint belongs to the disabled host ${match.name}.`);
+  }
+}
+
+/** Host names are unique per organization; report a clash instead of an internal error. */
+function translateHostNameClash(error: unknown): unknown {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    const { code, constraint_name: constraint } = cause as {
+      code?: unknown;
+      constraint_name?: unknown;
+    };
+    if (code === '23505' && constraint === 'hosts_organization_name_uq') {
+      return conflictError('A host with this name already exists.');
+    }
+  }
+  return error;
+}
+
 export async function createHost(input: CreateHostServiceInput): Promise<{ host: HostView }> {
   const executor = input.executor ?? db;
   const endpoint = parseDockerEndpoint(input.endpoint);
+  await refuseDisabledEngine(executor, input.organizationId, endpoint);
   const version = await verifyDockerSocket(endpoint);
   const dockerVersionStr = `${version.Version}@${version.Arch}`;
 
@@ -110,7 +149,10 @@ export async function createHost(input: CreateHostServiceInput): Promise<{ host:
       metadata: input.metadata ?? null,
       lastSeenAt: new Date(),
     })
-    .returning(hostColumns);
+    .returning(hostColumns)
+    .catch((error: unknown) => {
+      throw translateHostNameClash(error);
+    });
 
   const row = inserted[0];
   if (!row) throw internalError('Host creation failed.');
@@ -133,7 +175,7 @@ export async function listHosts(
   if (input.cursor && !cursor) throw validationError('The pagination cursor is not valid.');
 
   const rows = await executor
-    .select(hostColumns)
+    .select({ ...hostColumns, cursorKey: keysetTimestamp(hostsTable.createdAt) })
     .from(hostsTable)
     .where(
       and(
@@ -150,7 +192,7 @@ export async function listHosts(
 
   return {
     hosts: page.map(toHostView),
-    nextCursor: overflow && last ? encodeCursor([last.createdAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }
 
@@ -194,10 +236,13 @@ export async function updateHost(input: UpdateHostInput): Promise<HostView> {
 
   if (input.endpoint !== undefined) {
     const parsedEndpoint = parseDockerEndpoint(input.endpoint);
+    const current = await getHost({ ...input, executor });
+    await refuseDisabledEngine(executor, input.organizationId, parsedEndpoint, input.hostId);
     const version = await verifyDockerSocket(parsedEndpoint);
     patch.endpoint = input.endpoint;
     patch.dockerVersion = `${version.Version}@${version.Arch}`;
-    patch.status = 'healthy';
+    // Changing the endpoint must not re-enable a host an administrator disabled.
+    if (current.status !== 'disabled') patch.status = 'healthy';
     patch.lastErrorAt = null;
     patch.lastError = null;
   }
@@ -208,7 +253,10 @@ export async function updateHost(input: UpdateHostInput): Promise<HostView> {
     .where(
       and(eq(hostsTable.id, input.hostId), eq(hostsTable.organizationId, input.organizationId)),
     )
-    .returning(hostColumns);
+    .returning(hostColumns)
+    .catch((error: unknown) => {
+      throw translateHostNameClash(error);
+    });
 
   const row = updated[0];
   if (!row) throw notFoundError('The host does not exist.');
@@ -346,7 +394,7 @@ export async function refreshHost(input: RefreshHostInput): Promise<HostView> {
         lastError: null,
         updatedAt: new Date(),
       })
-      .where(eq(hostsTable.id, host.id));
+      .where(and(eq(hostsTable.id, host.id), ne(hostsTable.status, 'disabled')));
   } catch (error) {
     const lastError = error instanceof Error ? error.message : 'Docker engine unreachable';
     await executor
@@ -357,7 +405,7 @@ export async function refreshHost(input: RefreshHostInput): Promise<HostView> {
         lastError: lastError.slice(0, 500),
         updatedAt: new Date(),
       })
-      .where(eq(hostsTable.id, host.id));
+      .where(and(eq(hostsTable.id, host.id), ne(hostsTable.status, 'disabled')));
   }
 
   return await getHost({ ...input, executor });
@@ -397,7 +445,6 @@ export async function syncHostContainers(
 
   for (const dc of dockerContainers) {
     const firstName = dc.Names[0];
-    const shortId = firstName ? firstName.slice(1) : null;
     const name = firstName && firstName !== '/' ? firstName : null;
     const fields = {
       name,
@@ -409,6 +456,7 @@ export async function syncHostContainers(
       labels: dc.Labels,
       ports: dc.Ports,
       syncedAt: now,
+      shortId: dc.Id.slice(0, 12),
     };
 
     const existingId = existingMap.get(dc.Id);
@@ -424,7 +472,6 @@ export async function syncHostContainers(
       organizationId: input.organizationId,
       hostId: input.hostId,
       containerId: dc.Id,
-      shortId: shortId ? shortId.slice(0, 12) : null,
       ...fields,
     });
   }
