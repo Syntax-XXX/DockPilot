@@ -3,7 +3,7 @@ import { db, type DbExecutor } from '../db/index.js';
 import { aiApprovals, aiCredentials, auditLogs } from '../db/schema.js';
 import { writeAuditEvent } from '../lib/audit.js';
 import { conflictError, internalError, notFoundError, validationError } from '../lib/errors.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { revokeAiCredential } from './ai-credentials.js';
 import { revokeSession } from './sessions.js';
@@ -149,7 +149,7 @@ export async function listApprovals(
   await expireStaleApprovals(input.organizationId, executor);
 
   const rows = await executor
-    .select(approvalColumns)
+    .select({ ...approvalColumns, cursorKey: keysetTimestamp(aiApprovals.createdAt) })
     .from(aiApprovals)
     .leftJoin(aiCredentials, eq(aiCredentials.id, aiApprovals.requestedByCredentialId))
     .where(
@@ -168,7 +168,7 @@ export async function listApprovals(
 
   return {
     approvals: page.map(toView),
-    nextCursor: overflow && last ? encodeCursor([last.createdAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }
 

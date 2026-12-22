@@ -1,7 +1,7 @@
 import { and, desc, eq, gte, lte, type SQL } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { aiCredentials, auditLogs } from '../db/schema.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { notFoundError, validationError } from '../lib/errors.js';
 import type { AuditEvent, AuditEventQuery } from '@dockpilot/shared';
@@ -112,7 +112,7 @@ export async function listAuditEvents(
   ];
 
   const rows = await executor
-    .select(auditColumns)
+    .select({ ...auditColumns, cursorKey: keysetTimestamp(auditLogs.occurredAt) })
     .from(auditLogs)
     .leftJoin(aiCredentials, eq(aiCredentials.id, auditLogs.aiCredentialId))
     .where(and(...filters))
@@ -125,7 +125,7 @@ export async function listAuditEvents(
 
   return {
     events: page.map(toEvent),
-    nextCursor: overflow && last ? encodeCursor([last.occurredAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }
 

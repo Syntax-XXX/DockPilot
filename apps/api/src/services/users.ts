@@ -1,7 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { users } from '../db/schema.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { validationError } from '../lib/errors.js';
 import type { UserSummary } from '@dockpilot/shared';
@@ -22,6 +22,7 @@ export async function listUsers(
 
   const rows = await executor
     .select({
+      cursorKey: keysetTimestamp(users.createdAt),
       id: users.id,
       email: users.email,
       name: users.name,
@@ -52,6 +53,6 @@ export async function listUsers(
       disabled: row.disabledAt !== null,
       createdAt: row.createdAt.toISOString(),
     })),
-    nextCursor: overflow && last ? encodeCursor([last.createdAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }

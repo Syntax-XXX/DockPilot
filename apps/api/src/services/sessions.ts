@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { db, type DbExecutor } from '../db/index.js';
 import { sessions, users } from '../db/schema.js';
-import { keysetAfter } from '../lib/keyset.js';
+import { keysetAfter, keysetTimestamp } from '../lib/keyset.js';
 import { decodeCursor, encodeCursor } from '../lib/pagination.js';
 import { notFoundError, validationError } from '../lib/errors.js';
 import type { SessionSummary } from '@dockpilot/shared';
@@ -28,6 +28,7 @@ export async function listSessions(
 
   const rows = await executor
     .select({
+      cursorKey: keysetTimestamp(sessions.createdAt),
       id: sessions.id,
       userId: sessions.userId,
       userEmail: users.email,
@@ -59,7 +60,7 @@ export async function listSessions(
       expiresAt: row.expiresAt.toISOString(),
       lastSeenAt: row.lastSeenAt.toISOString(),
     })),
-    nextCursor: overflow && last ? encodeCursor([last.createdAt.toISOString(), last.id]) : null,
+    nextCursor: overflow && last ? encodeCursor([last.cursorKey, last.id]) : null,
   };
 }
 

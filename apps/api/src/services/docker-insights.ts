@@ -12,7 +12,7 @@ import {
   systemInfo as dockerSystemInfo,
   verifyDockerSocket,
 } from '../lib/docker.js';
-import { decodeCursor, encodeCursor } from '../lib/pagination.js';
+import { decodeOffsetCursor, encodeOffsetCursor } from '../lib/pagination.js';
 import { validationError } from '../lib/errors.js';
 import { getOperableHost } from './hosts.js';
 import { getContainer } from './containers.js';
@@ -306,8 +306,8 @@ export async function listImages(
   input: ListImagesInput,
 ): Promise<{ images: ImageView[]; nextCursor: string | null }> {
   const executor = input.executor ?? db;
-  const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
-  if (input.cursor && !cursor) throw validationError('The pagination cursor is not valid.');
+  const startIndex = input.cursor ? decodeOffsetCursor(input.cursor, 'image') : 0;
+  if (startIndex === undefined) throw validationError('The pagination cursor is not valid.');
 
   const host = await getOperableHost({
     organizationId: input.organizationId,
@@ -321,13 +321,12 @@ export async function listImages(
     .filter((image) => (input.danglingOnly === true ? image.dangling : true))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-  const startIndex = cursor ? Math.max(0, Number(cursor[0]) || 0) : 0;
   const slice = views.slice(startIndex, startIndex + input.limit);
   const nextIndex = startIndex + input.limit;
 
   return {
     images: slice,
-    nextCursor: nextIndex < views.length ? encodeCursor([String(nextIndex), 'image']) : null,
+    nextCursor: nextIndex < views.length ? encodeOffsetCursor(nextIndex, 'image') : null,
   };
 }
 
@@ -410,8 +409,8 @@ export async function listVolumes(
   input: ListVolumesInput,
 ): Promise<{ volumes: VolumeView[]; nextCursor: string | null }> {
   const executor = input.executor ?? db;
-  const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
-  if (input.cursor && !cursor) throw validationError('The pagination cursor is not valid.');
+  const startIndex = input.cursor ? decodeOffsetCursor(input.cursor, 'volume') : 0;
+  if (startIndex === undefined) throw validationError('The pagination cursor is not valid.');
 
   const host = await getOperableHost({
     organizationId: input.organizationId,
@@ -422,13 +421,12 @@ export async function listVolumes(
   const raw = await dockerListVolumes(endpoint);
   const views = raw.map(toVolumeView).sort((a, b) => a.name.localeCompare(b.name));
 
-  const startIndex = cursor ? Math.max(0, Number(cursor[0]) || 0) : 0;
   const slice = views.slice(startIndex, startIndex + input.limit);
   const nextIndex = startIndex + input.limit;
 
   return {
     volumes: slice,
-    nextCursor: nextIndex < views.length ? encodeCursor([String(nextIndex), 'volume']) : null,
+    nextCursor: nextIndex < views.length ? encodeOffsetCursor(nextIndex, 'volume') : null,
   };
 }
 
@@ -444,8 +442,8 @@ export async function listNetworks(
   input: ListNetworksInput,
 ): Promise<{ networks: NetworkView[]; nextCursor: string | null }> {
   const executor = input.executor ?? db;
-  const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
-  if (input.cursor && !cursor) throw validationError('The pagination cursor is not valid.');
+  const startIndex = input.cursor ? decodeOffsetCursor(input.cursor, 'network') : 0;
+  if (startIndex === undefined) throw validationError('The pagination cursor is not valid.');
 
   const host = await getOperableHost({
     organizationId: input.organizationId,
@@ -456,12 +454,11 @@ export async function listNetworks(
   const raw = await dockerListNetworks(endpoint);
   const views = raw.map(toNetworkView).sort((a, b) => a.name.localeCompare(b.name));
 
-  const startIndex = cursor ? Math.max(0, Number(cursor[0]) || 0) : 0;
   const slice = views.slice(startIndex, startIndex + input.limit);
   const nextIndex = startIndex + input.limit;
 
   return {
     networks: slice,
-    nextCursor: nextIndex < views.length ? encodeCursor([String(nextIndex), 'network']) : null,
+    nextCursor: nextIndex < views.length ? encodeOffsetCursor(nextIndex, 'network') : null,
   };
 }

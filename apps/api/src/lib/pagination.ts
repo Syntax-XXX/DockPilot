@@ -5,6 +5,11 @@ export function encodeCursor(keys: readonly [string, string]): string {
 }
 
 export function decodeCursor(cursor: string): [string, string] | undefined {
+  const keys = parseCursor(cursor);
+  return keys && !Number.isNaN(Date.parse(keys[0])) ? keys : undefined;
+}
+
+function parseCursor(cursor: string): [string, string] | undefined {
   if (cursor.length === 0 || cursor.length > cursorMaxLength) return undefined;
   if (!/^[A-Za-z0-9_-]+$/u.test(cursor)) return undefined;
   try {
@@ -13,10 +18,23 @@ export function decodeCursor(cursor: string): [string, string] | undefined {
     const first: unknown = parsed[0];
     const second: unknown = parsed[1];
     if (typeof first !== 'string' || typeof second !== 'string') return undefined;
-    if (Number.isNaN(Date.parse(first))) return undefined;
     if (second.length === 0 || second.length > 64) return undefined;
     return [first, second];
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Offset cursors page over lists that Docker returns in one response (images, volumes,
+ * networks). They have no timestamp, so they must not go through `decodeCursor`.
+ */
+export function encodeOffsetCursor(offset: number, kind: string): string {
+  return encodeCursor([String(offset), kind]);
+}
+
+export function decodeOffsetCursor(cursor: string, kind: string): number | undefined {
+  const keys = parseCursor(cursor);
+  if (keys?.[1] !== kind || !/^\d{1,9}$/u.test(keys[0])) return undefined;
+  return Number(keys[0]);
 }
