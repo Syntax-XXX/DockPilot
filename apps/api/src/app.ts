@@ -66,7 +66,9 @@ export async function buildApp() {
 
   await app.register(rateLimit, {
     global: true,
-    max: 120,
+    // A backstop per address. It is above the per-credential limits, so one agent cannot lock out
+    // the dashboard or another agent on the same address.
+    max: 600,
     timeWindow: '1 minute',
     allowList: [],
     enableDraftSpec: false,
